@@ -1,0 +1,36 @@
+{
+  "name": "magpie-tokenfuture",
+  "version": "0.1.0",
+  "description": "Magpie provider plugin for TokenFuture: one API key for an OpenAI-compatible relay.",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": "./index.mjs",
+  "files": [
+    "index.mjs",
+    "README.md"
+  ],
+  "scripts": {
+    "check": "node --check index.mjs && node --check test/index.test.mjs",
+    "test": "node --test"
+  },
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "opencode",
+    "provider",
+    "tokenfuture",
+    "openai-compatible"
+  ],
+  "license": "MIT",
+  "magpie": {
+    "name": "TokenFuture",
+    "maxConcurrency": 4,
+    "options": {
+      "baseUrl": "https://tokenfuture.si/v1"
+    },
+    "summary": {
+      "zh": "填入 TokenFuture API Key 即可使用。走 OpenAI Chat Completions 兼容接口，动态读取 /v1/models，支持流式输出与工具调用。",
+      "en": "Paste a TokenFuture API key to use it in Magpie. OpenAI Chat Completions compatible, with a live /v1/models catalog, streaming, and tool calls."
+    }
+  }
+}
