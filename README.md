@@ -22,7 +22,7 @@ TokenFuture 的签到接口只接受网页登录态，不接受 API Key。推荐
 
 1. 在 Magpie → Providers → TokenFuture 选择「TokenFuture 网页登录（自动签到）」。
 2. 插件会打开一个独立的 Chrome / Edge 登录窗口（按普通浏览器启动、不开放调试端口，人机验证可正常通过）；在窗口里登录 `https://tokenfuture.si`（邮箱密码、验证码或第三方登录都可以）。
-3. 登录完成后窗口会自动关闭（没自动关时手动关闭即可）。插件随后以无头方式读取登录态并刷新网页会话，再从账户读取一个可用的 API Key（优先最近使用过的可用 Key；没有则自动创建一个名为 `Magpie` 的 API Key），完成账号添加。
+3. 登录完成后窗口会自动关闭（没自动关时手动关闭即可）。插件随后以无头方式读取登录态并刷新网页会话，再按以下顺序准备可用于模型的 API Key：优先复用已分组且最近使用过的 Key；只有未分组的 Key 时自动把它分配到可用分组（优先公益分组）；没有任何 Key 时创建一个带分组的 `Magpie` Key。账户没有可用分组时会直接报错，不会添加一个 0 模型的占位账号。
 4. 在 Settings → Usage → Plugins → TokenFuture 打开 **Daily check-in** 开关，再按一次 **Check in now** 验证。
 
 登录窗口使用临时独立浏览器配置（Windows 下创建在 `D:\Codex\.tmp`），不会读取或影响日常浏览器里的 TokenFuture 登录态；登录成功或取消后窗口会自动关闭、临时配置自动清理。

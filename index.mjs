@@ -18,7 +18,7 @@ const WEBSITE = "https://tokenfuture.si";
 const WEB_API = "https://tokenfuture.si/api/v1";
 const LOGIN_URL = `${WEBSITE}/login`;
 const SDK = "@ai-sdk/openai-compatible";
-const VERSION = "0.3.0";
+const VERSION = "0.3.1";
 const FELL_BACK = Symbol.for("magpie.fellBack");
 const FELL_BACK_WHY = Symbol.for("magpie.fellBackWhy");
 const CATALOG_TIMEOUT_MS = 15_000;
@@ -1065,29 +1065,111 @@ async function launchLoginBrowser({
   return { url, profile, stop, waitForTokens };
 }
 
-function rankApiKeys(items) {
+function keyItems(items) {
   return (Array.isArray(items) ? items : [])
+    .filter((item) => item && typeof item === "object")
     .map((item) => ({
       ...item,
-      key: String(item?.key ?? item?.api_key ?? "").trim(),
+      key: cleanToken(
+        typeof item.key === "string"
+          ? item.key
+          : typeof item.api_key === "string"
+            ? item.api_key
+            : "",
+      ),
     }))
-    .filter((item) => item.key)
-    .filter((item) => item.key.length >= 8 && !/[*…]/.test(item.key))
     .filter(
       (item) =>
-        !item.status || String(item.status).toLowerCase() === "active",
-    )
-    .sort((a, b) => {
-      const used =
-        (Date.parse(b.last_used_at ?? "") || 0) -
-        (Date.parse(a.last_used_at ?? "") || 0);
-      if (used !== 0) return used;
-      return (
-        (Date.parse(b.created_at ?? "") || 0) -
-        (Date.parse(a.created_at ?? "") || 0)
-      );
-    })
+        item.key.length >= 8 &&
+        !/[*…]/.test(item.key) &&
+        (!item.status || String(item.status).toLowerCase() === "active"),
+    );
+}
+
+function hasAssignedGroup(item) {
+  if (item.group_id !== undefined) {
+    const id = Number(item.group_id);
+    return Number.isFinite(id) && id > 0;
+  }
+  if (item.group !== undefined) return Boolean(item.group);
+  return true;
+}
+
+function isUngroupedKey(item) {
+  if (item.group_id !== undefined) {
+    const id = Number(item.group_id);
+    return !(Number.isFinite(id) && id > 0);
+  }
+  if (item.group !== undefined) return !item.group;
+  return false;
+}
+
+function newestFirst(a, b) {
+  const used =
+    (Date.parse(b.last_used_at ?? "") || 0) -
+    (Date.parse(a.last_used_at ?? "") || 0);
+  if (used !== 0) return used;
+  return (
+    (Date.parse(b.created_at ?? "") || 0) -
+    (Date.parse(a.created_at ?? "") || 0)
+  );
+}
+
+function rankApiKeys(items) {
+  return keyItems(items)
+    .filter(hasAssignedGroup)
+    .sort(newestFirst)
     .map((item) => item.key);
+}
+
+function pickUngroupedKey(items) {
+  return (
+    keyItems(items)
+      .filter(
+        (item) =>
+          isUngroupedKey(item) &&
+          item.id !== undefined &&
+          item.id !== null &&
+          String(item.id).trim() !== "",
+      )
+      .sort(newestFirst)[0] ?? null
+  );
+}
+
+function extractList(value) {
+  if (Array.isArray(value)) return value;
+  for (const field of ["items", "list", "keys", "data"]) {
+    if (Array.isArray(value?.[field])) return value[field];
+  }
+  return [];
+}
+
+function pickAvailableGroup(groups) {
+  const ranked = extractList(groups)
+    .filter(
+      (group) =>
+        group &&
+        group.id !== undefined &&
+        group.id !== null &&
+        String(group.id).trim() !== "",
+    )
+    .map((group, index) => ({ group, index }))
+    .sort((a, b) => {
+      const aGift =
+        String(a.group.billing_wallet ?? "").toLowerCase() === "gifted" ? 0 : 1;
+      const bGift =
+        String(b.group.billing_wallet ?? "").toLowerCase() === "gifted" ? 0 : 1;
+      if (aGift !== bGift) return aGift - bGift;
+      const aRate = Number(a.group.rate_multiplier);
+      const bRate = Number(b.group.rate_multiplier);
+      const av =
+        Number.isFinite(aRate) && aRate >= 0 ? aRate : Number.POSITIVE_INFINITY;
+      const bv =
+        Number.isFinite(bRate) && bRate >= 0 ? bRate : Number.POSITIVE_INFINITY;
+      if (av !== bv) return av - bv;
+      return a.index - b.index;
+    });
+  return ranked[0]?.group ?? null;
 }
 
 async function callWithWebSession(session, call, { fetchImpl, signal }) {
@@ -1127,7 +1209,12 @@ async function acquireApiKey({ session, fetchImpl, signal }) {
           method,
           ...(body !== undefined ? { body } : {}),
           access: active.access,
-          operation: method === "POST" ? "创建 API Key" : "读取 API Key",
+          operation:
+            method === "POST"
+              ? "创建 API Key"
+              : method === "PUT"
+                ? "分配 API Key 分组"
+                : "读取 API Key",
           fetchImpl,
           secrets: [current.refresh, active.access, active.refresh].filter(
             Boolean,
@@ -1145,37 +1232,69 @@ async function acquireApiKey({ session, fetchImpl, signal }) {
     ["/keys?page=1&page_size=100", "/api-keys?page=1&page_size=100"],
     "GET",
   );
-  const items = Array.isArray(listed.value)
-    ? listed.value
-    : Array.isArray(listed.value?.items)
-      ? listed.value.items
-      : Array.isArray(listed.value?.list)
-        ? listed.value.list
-        : Array.isArray(listed.value?.keys)
-          ? listed.value.keys
-          : Array.isArray(listed.value?.data)
-            ? listed.value.data
-            : [];
-  const existing = rankApiKeys(items)[0];
-  if (existing) return { key: existing, session: current };
-
   const [primary, fallback] = listed.path.startsWith("/api-keys")
     ? ["/api-keys", "/keys"]
     : ["/keys", "/api-keys"];
+
+  let items = extractList(listed.value);
+  try {
+    const gifted = await call(
+      `${primary}?page=1&page_size=100&management_channel=gifted`,
+      "GET",
+    );
+    items = [...items, ...extractList(gifted)];
+  } catch {}
+
+  const seen = new Set();
+  items = items.filter((item) => {
+    const id = item?.id ?? item?.key ?? item?.api_key;
+    if (id === undefined || id === null) return true;
+    const tag = String(id);
+    if (seen.has(tag)) return false;
+    seen.add(tag);
+    return true;
+  });
+
+  const existing = rankApiKeys(items)[0];
+  if (existing) return { key: existing, session: current };
+
+  const groupsResult = await callUserKeys(
+    call,
+    ["/groups/available", "/groups"],
+    "GET",
+  );
+  const group = pickAvailableGroup(groupsResult.value);
+  if (!group) {
+    throw new Error(
+      "登录成功，但 TokenFuture 账户没有可用的 API 分组，无法创建可用于模型的 API Key；请先在 TokenFuture 网站配置分组后再试",
+    );
+  }
+
+  const ungrouped = pickUngroupedKey(items);
+  if (ungrouped) {
+    for (const base of [primary, fallback]) {
+      try {
+        const updated = await call(`${base}/${ungrouped.id}`, "PUT", {
+          group_id: group.id,
+        });
+        const key = keyItems([updated])[0]?.key ?? ungrouped.key;
+        return { key, session: current };
+      } catch (error) {
+        if (error?.status !== 404) break;
+      }
+    }
+  }
+
   const created = await callUserKeys(
     call,
     [primary, fallback],
     "POST",
-    { name: "Magpie" },
+    { name: "Magpie", group_id: group.id },
   );
-  const createdKey = cleanToken(
-    typeof created.value?.key === "string"
-      ? created.value.key
-      : created.value?.api_key,
-  );
-  if (!createdKey || /[*…]/.test(createdKey)) {
+  const createdKey = keyItems([created.value])[0]?.key ?? "";
+  if (!createdKey) {
     throw new Error(
-      "登录成功，但账户里没有可用的 API Key，自动创建也没有返回 API Key；请在 TokenFuture 网站创建一个 API Key 后再添加",
+      "登录成功，但自动创建 API Key 没有返回可用的 Key；请在 TokenFuture 网站创建一个带分组的 API Key 后再添加",
     );
   }
   return { key: createdKey, session: current };
@@ -1717,6 +1836,7 @@ export const _test = {
   findLoginBrowser,
   launchLoginBrowser,
   parseLoginUser,
+  pickAvailableGroup,
   profileHasLogin,
   rankApiKeys,
   readStoredLoginTokens,

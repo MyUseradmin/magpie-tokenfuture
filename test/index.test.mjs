@@ -27,6 +27,7 @@ const {
   redact,
   findLoginBrowser,
   parseLoginUser,
+  pickAvailableGroup,
   profileHasLogin,
   rankApiKeys,
 } = _test;
@@ -461,15 +462,18 @@ test("browser sign-in imports the newest active API key and web session", async 
             {
               key: olderKey,
               status: "active",
+              group_id: 3,
               last_used_at: "2026-12-18T08:00:00Z",
             },
             {
               key: newestKey,
               status: "active",
+              group_id: 3,
               last_used_at: "2026-12-19T08:00:00Z",
             },
           ],
         }),
+        envelope({ items: [] }),
       ],
       calls,
     ),
@@ -494,7 +498,7 @@ test("browser sign-in imports the newest active API key and web session", async 
   assert.match(result.accountId, /^tf-[a-f0-9]{12}$/);
   assert.ok(!result.accountId.includes(newestKey));
   assert.equal(browser.state.stops, 1);
-  assert.equal(calls.length, 2);
+  assert.equal(calls.length, 3);
   assert.equal(calls[0].url, `${WEB_API}/auth/refresh`);
   assert.deepEqual(calls[0].jsonBody, { refresh_token: FAKE_REFRESH });
   assert.equal(calls[1].url, `${WEB_API}/keys?page=1&page_size=100`);
@@ -502,6 +506,10 @@ test("browser sign-in imports the newest active API key and web session", async 
   assert.equal(
     calls[1].init.headers.authorization,
     `Bearer ${ROTATED_ACCESS}`,
+  );
+  assert.equal(
+    calls[2].url,
+    `${WEB_API}/keys?page=1&page_size=100&management_channel=gifted`,
   );
 });
 
@@ -516,7 +524,30 @@ test("browser sign-in creates a Magpie API key when the account has none", async
       [
         envelope(refreshPayload()),
         envelope({ items: [{ key: "sk-inactive-0000", status: "inactive" }] }),
-        envelope({ key: createdKey, name: "Magpie", status: "active" }),
+        envelope({ items: [] }),
+        envelope([
+          {
+            id: 30,
+            name: "Claude（无Fable）",
+            platform: "anthropic",
+            rate_multiplier: 0.6,
+            billing_wallet: "paid",
+          },
+          {
+            id: 15,
+            name: "GPT（公益渠道）",
+            platform: "openai",
+            rate_multiplier: 1,
+            billing_wallet: "gifted",
+          },
+        ]),
+        envelope({
+          id: 12001,
+          key: createdKey,
+          name: "Magpie",
+          status: "active",
+          group_id: 15,
+        }),
       ],
       calls,
     ),
@@ -528,10 +559,11 @@ test("browser sign-in creates a Magpie API key when the account has none", async
   assert.equal(result.key, createdKey);
   assert.equal(result.uid, undefined);
   assert.equal(browser.state.stops, 1);
-  assert.equal(calls.length, 3);
-  assert.equal(calls[2].url, `${WEB_API}/keys`);
-  assert.equal(calls[2].init.method, "POST");
-  assert.deepEqual(calls[2].jsonBody, { name: "Magpie" });
+  assert.equal(calls.length, 5);
+  assert.equal(calls[3].url, `${WEB_API}/groups/available`);
+  assert.equal(calls[4].url, `${WEB_API}/keys`);
+  assert.equal(calls[4].init.method, "POST");
+  assert.deepEqual(calls[4].jsonBody, { name: "Magpie", group_id: 15 });
 });
 
 test("browser sign-in falls back to /api-keys when /keys is missing", async () => {
@@ -545,7 +577,8 @@ test("browser sign-in falls back to /api-keys when /keys is missing", async () =
       [
         envelope(refreshPayload()),
         jsonResponse(404, { message: "not found" }),
-        envelope({ items: [{ key: activeKey, status: "active" }] }),
+        envelope({ items: [{ key: activeKey, status: "active", group_id: 5 }] }),
+        envelope({ items: [] }),
       ],
       calls,
     ),
@@ -555,9 +588,97 @@ test("browser sign-in falls back to /api-keys when /keys is missing", async () =
   const result = await started.callback(undefined, {});
   assert.equal(result.type, "success");
   assert.equal(result.key, activeKey);
-  assert.equal(calls.length, 3);
+  assert.equal(calls.length, 4);
   assert.equal(calls[1].url, `${WEB_API}/keys?page=1&page_size=100`);
   assert.equal(calls[2].url, `${WEB_API}/api-keys?page=1&page_size=100`);
+  assert.equal(
+    calls[3].url,
+    `${WEB_API}/api-keys?page=1&page_size=100&management_channel=gifted`,
+  );
+  assert.equal(browser.state.stops, 1);
+});
+
+test("browser sign-in assigns a group to an existing ungrouped Magpie key", async () => {
+  const ungroupedKey = ["sk", "magpie", "tokenfuture", "4cb2"].join("-");
+  const calls = [];
+  const browser = fakeBrowser();
+  const plugin = createTokenFuturePlugin({
+    env: {},
+    launchBrowser: browser.launchBrowser,
+    fetchImpl: queuedFetch(
+      [
+        envelope(refreshPayload()),
+        envelope({
+          items: [
+            {
+              id: 11055,
+              name: "Magpie",
+              key: ungroupedKey,
+              status: "active",
+              group_id: null,
+              group: null,
+            },
+          ],
+        }),
+        envelope({ items: [] }),
+        envelope([
+          { id: 30, name: "Claude", billing_wallet: "paid", rate_multiplier: 0.6 },
+          { id: 15, name: "GPT（公益渠道）", billing_wallet: "gifted", rate_multiplier: 1 },
+        ]),
+        envelope({ id: 11055, key: ungroupedKey, group_id: 15, status: "active" }),
+      ],
+      calls,
+    ),
+  });
+
+  const started = await plugin.auth.methods[1].authorize({}, {});
+  const result = await started.callback(undefined, {});
+  assert.equal(result.type, "success");
+  assert.equal(result.key, ungroupedKey);
+  assert.equal(calls.length, 5);
+  assert.equal(calls[3].url, `${WEB_API}/groups/available`);
+  assert.equal(calls[4].url, `${WEB_API}/keys/11055`);
+  assert.equal(calls[4].init.method, "PUT");
+  assert.deepEqual(calls[4].jsonBody, { group_id: 15 });
+  assert.equal(browser.state.stops, 1);
+});
+
+test("browser sign-in refuses a placeholder account when no group is available", async () => {
+  const ungroupedKey = ["sk", "magpie", "tokenfuture", "4cb2"].join("-");
+  const calls = [];
+  const browser = fakeBrowser();
+  const plugin = createTokenFuturePlugin({
+    env: {},
+    launchBrowser: browser.launchBrowser,
+    fetchImpl: queuedFetch(
+      [
+        envelope(refreshPayload()),
+        envelope({
+          items: [
+            {
+              id: 11055,
+              name: "Magpie",
+              key: ungroupedKey,
+              status: "active",
+              group_id: null,
+            },
+          ],
+        }),
+        envelope({ items: [] }),
+        envelope([]),
+      ],
+      calls,
+    ),
+  });
+  const started = await plugin.auth.methods[1].authorize({}, {});
+  const result = await started.callback(undefined, {});
+  assert.equal(result.type, "failed");
+  assert.match(result.error, /分组/);
+  assert.equal(calls.length, 4);
+  assert.equal(
+    calls.some((item) => item.init.method === "POST" && item.url.endsWith("/keys")),
+    false,
+  );
   assert.equal(browser.state.stops, 1);
 });
 
@@ -643,11 +764,20 @@ test("browser sign-in helpers pick browsers, users and ranked API keys", () => {
     rankApiKeys([
       { key: "sk-inactive-key", status: "inactive" },
       { key: "sk-masked…key", status: "active" },
+      { key: "sk-ungrouped-key", status: "active", group_id: null, last_used_at: "2026-12-20T00:00:00Z" },
       { key: "sk-older-key", status: "active", last_used_at: "2026-12-17T00:00:00Z" },
       { key: "sk-newer-key", status: "active", last_used_at: "2026-12-18T00:00:00Z" },
       { key: "sk-fresh-key", status: "active", created_at: "2026-12-19T00:00:00Z" },
     ]),
     ["sk-newer-key", "sk-older-key", "sk-fresh-key"],
+  );
+  assert.deepEqual(
+    pickAvailableGroup([
+      { id: 30, billing_wallet: "paid", rate_multiplier: 0.6 },
+      { id: 31, billing_wallet: "gifted", rate_multiplier: 0.8 },
+      { id: 15, billing_wallet: "gifted", rate_multiplier: 1 },
+    ]),
+    { id: 31, billing_wallet: "gifted", rate_multiplier: 0.8 },
   );
 });
 
