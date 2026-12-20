@@ -11,6 +11,7 @@ const TokenFuturePlugin = TokenFutureDefault;
 
 const {
   DEFAULT_BASE,
+  WEB_API,
   FELL_BACK,
   FELL_BACK_WHY,
   FALLBACK_IDS,
@@ -18,9 +19,15 @@ const {
   resolveBase,
   nameFromId,
   fallbackModels,
+  cleanToken,
+  redact,
 } = _test;
 
 const FAKE_KEY = ["sk", "test", "tokenfuture", "0000"].join("-");
+const FAKE_ACCESS = ["fake", "access", "tokenfuture", "1111"].join("-");
+const FAKE_REFRESH = ["fake", "refresh", "tokenfuture", "2222"].join("-");
+const ROTATED_ACCESS = ["fake", "rotated", "access", "3333"].join("-");
+const ROTATED_REFRESH = ["fake", "rotated", "refresh", "4444"].join("-");
 
 function jsonResponse(status, body) {
   return {
@@ -29,6 +36,74 @@ function jsonResponse(status, body) {
     async json() {
       return body;
     },
+  };
+}
+
+function envelope(data) {
+  return jsonResponse(200, { code: 0, data });
+}
+
+function queuedFetch(responses, calls = []) {
+  return async (url, init = {}) => {
+    calls.push({
+      url,
+      init,
+      jsonBody: init.body === undefined ? undefined : JSON.parse(init.body),
+    });
+    const next = responses.shift();
+    if (!next) throw new Error(`unexpected fetch: ${url}`);
+    if (next instanceof Error) throw next;
+    return next;
+  };
+}
+
+function makeAuthClient(initial) {
+  let stored = structuredClone(initial);
+  let setBody;
+  let lockOptions;
+  const events = [];
+  return {
+    client: {
+      auth: {
+        async lock(options, fn) {
+          lockOptions = options;
+          events.push("lock");
+          return fn(structuredClone(stored));
+        },
+        async set(options) {
+          setBody = structuredClone(options.body);
+          stored = structuredClone(options.body);
+          events.push("set");
+          return { data: true };
+        },
+      },
+    },
+    events,
+    get stored() {
+      return stored;
+    },
+    get setBody() {
+      return setBody;
+    },
+    get lockOptions() {
+      return lockOptions;
+    },
+  };
+}
+
+const WEB_AUTH = {
+  type: "oauth",
+  key: FAKE_KEY,
+  access: FAKE_ACCESS,
+  refresh: FAKE_REFRESH,
+  expires: Date.now() + 3_600_000,
+};
+
+function refreshPayload() {
+  return {
+    access_token: ROTATED_ACCESS,
+    refresh_token: ROTATED_REFRESH,
+    expires_in: 3600,
   };
 }
 
@@ -195,11 +270,16 @@ test("auth loader returns baseURL and key, empty without auth", async () => {
   assert.match(auth.headers["user-agent"], /^magpie-tokenfuture\//);
 });
 
-test("auth metadata exposes one api method", async () => {
+test("auth metadata exposes API key and web-session methods", async () => {
   const plugin = createTokenFuturePlugin({ env: {} });
   assert.equal(plugin.auth.provider, "tokenfuture");
-  assert.equal(plugin.auth.methods.length, 1);
+  assert.equal(plugin.auth.methods.length, 2);
   assert.equal(plugin.auth.methods[0].type, "api");
+  assert.equal(plugin.auth.methods[1].type, "api");
+  assert.equal(plugin.auth.methods[1].prompts.length, 2);
+  assert.equal(plugin.auth.methods[1].prompts[0].type, "password");
+  assert.equal(plugin.auth.rotating, true);
+  assert.equal(plugin.auth.keepAlive, false);
 });
 
 test("nameFromId handles vendor prefixes and acronyms", () => {
@@ -212,4 +292,654 @@ test("named factory export matches default", async () => {
   const a = await TokenFutureAuthPlugin({}, { env: {} });
   assert.equal(typeof a.config, "function");
   assert.equal(typeof a.provider.models, "function");
+  assert.equal(typeof a.auth.checkin, "function");
+});
+
+test("web-session sign-in validates refresh token and stores both credentials", async () => {
+  const calls = [];
+  const plugin = createTokenFuturePlugin({
+    env: {},
+    baseUrl: "https://relay.example/v1",
+    fetchImpl: queuedFetch(
+      [
+        jsonResponse(200, { data: [{ id: "gpt-5" }] }),
+        envelope(refreshPayload()),
+      ],
+      calls,
+    ),
+  });
+  const result = await plugin.auth.methods[1].authorize(
+    {
+      apiKey: `  ${FAKE_KEY}  `,
+      refreshToken: JSON.stringify(FAKE_REFRESH),
+    },
+    {},
+  );
+
+  assert.equal(result.type, "success");
+  assert.equal(result.key, FAKE_KEY);
+  assert.equal(result.access, ROTATED_ACCESS);
+  assert.equal(result.refresh, ROTATED_REFRESH);
+  assert.ok(result.expires > Date.now() + 3_500_000);
+  assert.match(result.accountId, /^tf-[a-f0-9]{12}$/);
+  assert.ok(!result.accountId.includes(FAKE_KEY));
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].url, "https://relay.example/v1/models");
+  assert.equal(calls[0].init.method, "GET");
+  assert.equal(calls[0].init.headers.authorization, `Bearer ${FAKE_KEY}`);
+  assert.equal(calls[1].url, `${WEB_API}/auth/refresh`);
+  assert.equal(calls[1].init.method, "POST");
+  assert.equal(calls[1].init.redirect, "error");
+  assert.equal(calls[1].init.headers.authorization, undefined);
+  assert.deepEqual(calls[1].jsonBody, { refresh_token: FAKE_REFRESH });
+});
+
+test("web-session sign-in rejects missing or expired refresh tokens safely", async () => {
+  let called = false;
+  const plugin = createTokenFuturePlugin({
+    env: {},
+    fetchImpl: async () => {
+      called = true;
+      return jsonResponse(200, { data: [{ id: "gpt-5" }] });
+    },
+  });
+  const missing = await plugin.auth.methods[1].authorize(
+    { apiKey: FAKE_KEY, refreshToken: "   " },
+    {},
+  );
+  assert.equal(missing.type, "failed");
+  assert.equal(called, false);
+
+  const failing = createTokenFuturePlugin({
+    env: {},
+    fetchImpl: queuedFetch([
+      jsonResponse(200, { data: [{ id: "gpt-5" }] }),
+      jsonResponse(401, {
+        code: 401,
+        reason: "REFRESH_TOKEN_INVALID",
+        message: `invalid ${FAKE_REFRESH}`,
+      }),
+    ]),
+  });
+  const expired = await failing.auth.methods[1].authorize(
+    { apiKey: FAKE_KEY, refreshToken: FAKE_REFRESH },
+    {},
+  );
+  assert.equal(expired.type, "failed");
+  assert.match(expired.error, /失效/);
+  assert.ok(!expired.error.includes(FAKE_KEY));
+  assert.ok(!expired.error.includes(FAKE_REFRESH));
+});
+
+test("web-session sign-in rejects an invalid API key before rotating the refresh token", async () => {
+  const calls = [];
+  const plugin = createTokenFuturePlugin({
+    env: {},
+    fetchImpl: queuedFetch(
+      [jsonResponse(401, { message: FAKE_KEY })],
+      calls,
+    ),
+  });
+  const result = await plugin.auth.methods[1].authorize(
+    { apiKey: FAKE_KEY, refreshToken: FAKE_REFRESH },
+    {},
+  );
+  assert.equal(result.type, "failed");
+  assert.match(result.error, /API Key/);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, `${DEFAULT_BASE}/models`);
+  assert.ok(!result.error.includes(FAKE_KEY));
+  assert.ok(!result.error.includes(FAKE_REFRESH));
+});
+
+test("web-session sign-in tolerates a transient model-list failure", async () => {
+  const plugin = createTokenFuturePlugin({
+    env: {},
+    fetchImpl: queuedFetch([
+      jsonResponse(503, { message: "temporarily unavailable" }),
+      envelope(refreshPayload()),
+    ]),
+  });
+  const result = await plugin.auth.methods[1].authorize(
+    { apiKey: FAKE_KEY, refreshToken: FAKE_REFRESH },
+    {},
+  );
+  assert.equal(result.type, "success");
+  assert.equal(result.key, FAKE_KEY);
+});
+
+test("auth.refresh rotates credentials and marks only explicit refusals as expired", async () => {
+  const success = createTokenFuturePlugin({
+    env: {},
+    fetchImpl: queuedFetch([jsonResponse(200, refreshPayload())]),
+  });
+  const refreshed = await success.auth.refresh(WEB_AUTH);
+  assert.equal(refreshed.access, ROTATED_ACCESS);
+  assert.equal(refreshed.refresh, ROTATED_REFRESH);
+  assert.equal(typeof refreshed.expires, "number");
+  assert.ok(refreshed.expires > Date.now() + 3_500_000);
+  assert.deepEqual(Object.keys(refreshed).sort(), [
+    "access",
+    "expires",
+    "refresh",
+  ]);
+
+  const cases = [
+    {
+      response: jsonResponse(401, {
+        code: 401,
+        reason: "REFRESH_TOKEN_INVALID",
+      }),
+      expired: true,
+    },
+    {
+      response: jsonResponse(400, { code: "INVALID_REFRESH_TOKEN" }),
+      expired: true,
+    },
+    {
+      response: jsonResponse(400, { message: "malformed request" }),
+      expired: false,
+    },
+    {
+      response: jsonResponse(429, { code: 429, message: FAKE_REFRESH }),
+      expired: false,
+    },
+    {
+      response: jsonResponse(500, { message: FAKE_ACCESS }),
+      expired: false,
+    },
+    {
+      response: new Error(`socket failed ${FAKE_REFRESH}`),
+      expired: false,
+    },
+  ];
+  for (const item of cases) {
+    const plugin = createTokenFuturePlugin({
+      env: {},
+      fetchImpl: queuedFetch([item.response]),
+    });
+    await assert.rejects(
+      () => plugin.auth.refresh(WEB_AUTH),
+      (error) => {
+        assert.equal(error.signIn === "expired", item.expired);
+        assert.ok(!error.message.includes(FAKE_KEY));
+        assert.ok(!error.message.includes(FAKE_ACCESS));
+        assert.ok(!error.message.includes(FAKE_REFRESH));
+        return true;
+      },
+    );
+  }
+});
+
+test("auth.same merges API-key and web-session sign-ins for the same account", async () => {
+  const plugin = createTokenFuturePlugin({ env: {} });
+  assert.equal(
+    plugin.auth.same(
+      { type: "api", key: FAKE_KEY },
+      { type: "oauth", key: FAKE_KEY, refresh: FAKE_REFRESH },
+    ),
+    true,
+  );
+  assert.equal(
+    plugin.auth.same(
+      { type: "oauth", refresh: FAKE_REFRESH },
+      { type: "oauth", refresh: FAKE_REFRESH },
+    ),
+    true,
+  );
+  assert.equal(
+    plugin.auth.same(
+      { key: FAKE_KEY },
+      { key: ["sk", "different", "0000"].join("-") },
+    ),
+    false,
+  );
+  assert.equal(plugin.auth.same({}, {}), false);
+});
+
+test("loader never sends the web access token to chat", async () => {
+  const plugin = createTokenFuturePlugin({ env: {} });
+  const paired = await plugin.auth.loader(async () => WEB_AUTH);
+  assert.equal(paired.apiKey, FAKE_KEY);
+  const webOnly = await plugin.auth.loader(async () => ({
+    type: "oauth",
+    access: FAKE_ACCESS,
+    refresh: FAKE_REFRESH,
+    expires: WEB_AUTH.expires,
+  }));
+  assert.deepEqual(webOnly, {});
+});
+
+test("API-key-only accounts ask for a web session instead of faking check-in", async () => {
+  let fetched = false;
+  const supported = await TokenFuturePlugin(
+    { magpie: { checkinActionRequired: true } },
+    {
+      env: {},
+      fetchImpl: async () => {
+        fetched = true;
+        return envelope({});
+      },
+    },
+  );
+  const action = await supported.auth.checkin(async () => ({
+    type: "api",
+    key: FAKE_KEY,
+  }));
+  assert.equal(action.outcome, "action_required");
+  assert.match(action.message, /网页会话/);
+  assert.equal(fetched, false);
+
+  const older = createTokenFuturePlugin({ env: {} });
+  const inactive = await older.auth.checkin(async () => ({
+    type: "api",
+    key: FAKE_KEY,
+  }));
+  assert.equal(inactive.outcome, "inactive");
+  assert.match(inactive.message, /网页/);
+
+  const noAuth = await older.auth.checkin(async () => {
+    throw new Error("not signed in");
+  });
+  assert.equal(noAuth.outcome, "inactive");
+});
+
+test("check-in reports closed campaigns and existing claims", async () => {
+  const closedPlugin = createTokenFuturePlugin({
+    env: {},
+    baseUrl: "https://relay.example/v1",
+    fetchImpl: queuedFetch([
+      envelope({ enabled: false, closed_message: "活动维护中" }),
+    ]),
+  });
+  assert.deepEqual(
+    await closedPlugin.auth.checkin(async () => WEB_AUTH),
+    { outcome: "inactive", message: "活动维护中" },
+  );
+
+  const calls = [];
+  const donePlugin = createTokenFuturePlugin({
+    env: {},
+    fetchImpl: queuedFetch(
+      [
+        envelope({
+          enabled: true,
+          checked_in: true,
+          completed_streak_days: 4,
+          server_date: "2026-12-18",
+        }),
+      ],
+      calls,
+    ),
+  });
+  const done = await donePlugin.auth.checkin(async () => WEB_AUTH);
+  assert.deepEqual(done, {
+    outcome: "done",
+    streak: 4,
+    until: "2026-12-18T16:00:00.000Z",
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, `${WEB_API}/user/checkin`);
+  assert.equal(calls[0].init.method, "GET");
+  assert.equal(calls[0].init.headers.authorization, `Bearer ${FAKE_ACCESS}`);
+  assert.equal(calls[0].init.redirect, "error");
+});
+
+test("check-in claims reward and derives the streak", async () => {
+  const calls = [];
+  const plugin = createTokenFuturePlugin({
+    env: {},
+    fetchImpl: queuedFetch(
+      [
+        envelope({
+          enabled: true,
+          checked_in: false,
+          completed_streak_days: 2,
+          streak_day: 3,
+          next_reward_amount: 0.1,
+          server_date: "2026-12-18",
+        }),
+        envelope({
+          already_checked_in: false,
+          record: { amount: 0.1 },
+        }),
+      ],
+      calls,
+    ),
+  });
+  const result = await plugin.auth.checkin(async () => WEB_AUTH);
+  assert.deepEqual(result, {
+    outcome: "claimed",
+    message: "TokenFuture 今日签到成功",
+    credit: 0.1,
+    streak: 3,
+    until: "2026-12-18T16:00:00.000Z",
+  });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].url, `${WEB_API}/user/checkin`);
+  assert.equal(calls[1].init.method, "POST");
+  assert.equal(calls[1].init.headers.authorization, `Bearer ${FAKE_ACCESS}`);
+  assert.match(calls[1].init.headers["content-type"], /application\/json/);
+  assert.deepEqual(calls[1].jsonBody, {});
+});
+
+test("check-in treats an already-claimed POST as done", async () => {
+  const plugin = createTokenFuturePlugin({
+    env: {},
+    fetchImpl: queuedFetch([
+      envelope({
+        enabled: true,
+        checked_in: false,
+        streak_day: 5,
+        server_date: "2026-12-18",
+      }),
+      envelope({ already_checked_in: true, record: { amount: 0 } }),
+    ]),
+  });
+  const result = await plugin.auth.checkin(async () => WEB_AUTH);
+  assert.equal(result.outcome, "done");
+  assert.equal(result.streak, 5);
+  assert.equal(result.credit, undefined);
+});
+
+test("check-in refreshes on 401, persists rotated tokens, and retries once", async () => {
+  const calls = [];
+  const authClient = makeAuthClient(WEB_AUTH);
+  const plugin = createTokenFuturePlugin({
+    env: {},
+    client: authClient.client,
+    fetchImpl: queuedFetch(
+      [
+        jsonResponse(401, { code: "INVALID_TOKEN" }),
+        envelope(refreshPayload()),
+        envelope({
+          enabled: true,
+          checked_in: true,
+          completed_streak_days: 1,
+          server_date: "2026-12-18",
+        }),
+      ],
+      calls,
+    ),
+  });
+
+  const result = await plugin.auth.checkin(async () => WEB_AUTH);
+  assert.equal(result.outcome, "done");
+  assert.equal(result.signIn, "renewed");
+  assert.equal(authClient.lockOptions.path.id, "tokenfuture");
+  assert.deepEqual(authClient.events, ["lock", "set"]);
+  assert.equal(authClient.setBody.type, "oauth");
+  assert.equal(authClient.setBody.key, FAKE_KEY);
+  assert.equal(authClient.setBody.access, ROTATED_ACCESS);
+  assert.equal(authClient.setBody.refresh, ROTATED_REFRESH);
+  assert.ok(authClient.setBody.expires > Date.now() + 3_500_000);
+  assert.deepEqual(
+    calls.map((call) => `${call.init.method} ${call.url}`),
+    [
+      `GET ${WEB_API}/user/checkin`,
+      `POST ${WEB_API}/auth/refresh`,
+      `GET ${WEB_API}/user/checkin`,
+    ],
+  );
+  assert.equal(
+    calls[2].init.headers.authorization,
+    `Bearer ${ROTATED_ACCESS}`,
+  );
+});
+
+test("check-in reuses a token another host already renewed under the lock", async () => {
+  const calls = [];
+  const newer = {
+    ...WEB_AUTH,
+    access: ROTATED_ACCESS,
+    refresh: ROTATED_REFRESH,
+  };
+  const authClient = makeAuthClient(newer);
+  const plugin = createTokenFuturePlugin({
+    env: {},
+    client: authClient.client,
+    fetchImpl: queuedFetch(
+      [
+        jsonResponse(401, { code: "INVALID_TOKEN" }),
+        envelope({
+          enabled: true,
+          checked_in: true,
+          completed_streak_days: 2,
+          server_date: "2026-12-18",
+        }),
+      ],
+      calls,
+    ),
+  });
+  const result = await plugin.auth.checkin(async () => WEB_AUTH);
+  assert.equal(result.outcome, "done");
+  assert.equal(result.signIn, "renewed");
+  assert.deepEqual(authClient.events, ["lock"]);
+  assert.equal(authClient.setBody, undefined);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].init.headers.authorization, `Bearer ${ROTATED_ACCESS}`);
+});
+
+test("check-in retries saving a rotated token and expires only if saving keeps failing", async () => {
+  const succeeding = makeAuthClient(WEB_AUTH);
+  let attempts = 0;
+  const originalSet = succeeding.client.auth.set;
+  succeeding.client.auth.set = async (options) => {
+    attempts += 1;
+    if (attempts < 3) throw new Error("file busy");
+    return originalSet(options);
+  };
+  const recovered = createTokenFuturePlugin({
+    env: {},
+    client: succeeding.client,
+    fetchImpl: queuedFetch([
+      jsonResponse(401, { code: "INVALID_TOKEN" }),
+      envelope(refreshPayload()),
+      envelope({
+        enabled: true,
+        checked_in: true,
+        completed_streak_days: 1,
+        server_date: "2026-12-18",
+      }),
+    ]),
+  });
+  const recoveredResult = await recovered.auth.checkin(async () => WEB_AUTH);
+  assert.equal(recoveredResult.outcome, "done");
+  assert.equal(recoveredResult.signIn, "renewed");
+  assert.equal(attempts, 3);
+  assert.equal(succeeding.setBody.refresh, ROTATED_REFRESH);
+
+  const failing = makeAuthClient(WEB_AUTH);
+  failing.client.auth.set = async () => {
+    throw new Error("disk full");
+  };
+  const calls = [];
+  const lost = createTokenFuturePlugin({
+    env: {},
+    client: failing.client,
+    fetchImpl: queuedFetch(
+      [
+        jsonResponse(401, { code: "INVALID_TOKEN" }),
+        envelope(refreshPayload()),
+      ],
+      calls,
+    ),
+  });
+  const lostResult = await lost.auth.checkin(async () => WEB_AUTH);
+  assert.equal(lostResult.outcome, "failed");
+  assert.equal(lostResult.signIn, "expired");
+  assert.equal(calls.length, 2);
+});
+
+test("check-in does not consume a refresh token when the host cannot persist it", async () => {
+  const calls = [];
+  const plugin = createTokenFuturePlugin({
+    env: {},
+    fetchImpl: queuedFetch(
+      [jsonResponse(401, { code: "INVALID_TOKEN" })],
+      calls,
+    ),
+  });
+  const result = await plugin.auth.checkin(async () => WEB_AUTH);
+  assert.equal(result.outcome, "failed");
+  assert.notEqual(result.signIn, "expired");
+  assert.equal(calls.length, 1);
+});
+
+test("check-in refreshes before a 401 retry on POST", async () => {
+  const calls = [];
+  const authClient = makeAuthClient(WEB_AUTH);
+  const plugin = createTokenFuturePlugin({
+    env: {},
+    client: authClient.client,
+    fetchImpl: queuedFetch(
+      [
+        envelope({
+          enabled: true,
+          checked_in: false,
+          streak_day: 1,
+          server_date: "2026-12-18",
+        }),
+        jsonResponse(401, { code: "INVALID_TOKEN" }),
+        envelope(refreshPayload()),
+        envelope({
+          already_checked_in: false,
+          record: { amount: 0.25 },
+        }),
+      ],
+      calls,
+    ),
+  });
+
+  const result = await plugin.auth.checkin(async () => WEB_AUTH);
+  assert.equal(result.outcome, "claimed");
+  assert.equal(result.credit, 0.25);
+  assert.equal(result.streak, 1);
+  assert.equal(result.signIn, "renewed");
+  assert.equal(calls.length, 4);
+  assert.equal(calls[3].init.headers.authorization, `Bearer ${ROTATED_ACCESS}`);
+});
+
+test("check-in marks rejected refresh as expired without leaking credentials", async () => {
+  let setCalled = false;
+  const authClient = makeAuthClient(WEB_AUTH);
+  authClient.client.auth.set = async () => {
+    setCalled = true;
+    return { data: true };
+  };
+  const plugin = createTokenFuturePlugin({
+    env: {},
+    client: authClient.client,
+    fetchImpl: queuedFetch([
+      jsonResponse(401, {
+        code: "INVALID_TOKEN",
+        message: `bad ${FAKE_ACCESS}`,
+      }),
+      jsonResponse(401, {
+        code: 401,
+        reason: "REFRESH_TOKEN_INVALID",
+        message: `bad ${FAKE_REFRESH}`,
+      }),
+    ]),
+  });
+  const result = await plugin.auth.checkin(async () => WEB_AUTH);
+  assert.equal(result.outcome, "failed");
+  assert.equal(result.signIn, "expired");
+  assert.equal(setCalled, false);
+  assert.ok(!result.message.includes(FAKE_KEY));
+  assert.ok(!result.message.includes(FAKE_ACCESS));
+  assert.ok(!result.message.includes(FAKE_REFRESH));
+});
+
+test("transient refresh and check-in failures keep sign-in state", async () => {
+  const failures = [
+    {
+      responses: [
+        jsonResponse(401, { code: "INVALID_TOKEN" }),
+        new Error(`network ${FAKE_REFRESH}`),
+      ],
+    },
+    {
+      responses: [
+        jsonResponse(429, { code: 429, message: FAKE_ACCESS }),
+      ],
+    },
+    {
+      responses: [
+        jsonResponse(500, { code: 500, message: FAKE_REFRESH }),
+      ],
+    },
+    {
+      responses: [new Error(`socket ${FAKE_ACCESS}`)],
+    },
+  ];
+  for (const item of failures) {
+    const authClient = makeAuthClient(WEB_AUTH);
+    const plugin = createTokenFuturePlugin({
+      env: {},
+      client: authClient.client,
+      fetchImpl: queuedFetch(item.responses),
+    });
+    const result = await plugin.auth.checkin(async () => WEB_AUTH);
+    assert.equal(result.outcome, "failed");
+    assert.notEqual(result.signIn, "expired");
+    assert.equal(authClient.setBody, undefined);
+    assert.ok(!result.message.includes(FAKE_KEY));
+    assert.ok(!result.message.includes(FAKE_ACCESS));
+    assert.ok(!result.message.includes(FAKE_REFRESH));
+  }
+});
+
+test("malformed check-in responses fail instead of claiming success", async () => {
+  const malformed = [
+    [
+      {
+        ok: true,
+        status: 200,
+        async json() {
+          throw new Error("bad json");
+        },
+      },
+    ],
+    [envelope({ enabled: true, checked_in: false }), envelope({})],
+    [
+      envelope({ enabled: true, checked_in: false }),
+      envelope({ already_checked_in: false }),
+    ],
+    [
+      envelope({ enabled: true, checked_in: false }),
+      envelope({ already_checked_in: false, record: null }),
+    ],
+    [
+      envelope({ enabled: true, checked_in: false }),
+      envelope({ already_checked_in: false, record: "invalid" }),
+    ],
+    [envelope({ enabled: true })],
+  ];
+  for (const [index, responses] of malformed.entries()) {
+    const calls = [];
+    const plugin = createTokenFuturePlugin({
+      env: {},
+      fetchImpl: queuedFetch(responses, calls),
+    });
+    const result = await plugin.auth.checkin(async () => WEB_AUTH);
+    assert.equal(result.outcome, "failed");
+    if (index === malformed.length - 1) assert.equal(calls.length, 1);
+  }
+});
+
+test("redaction covers raw and embedded credentials", () => {
+  const text = [
+    `Bearer ${FAKE_ACCESS}`,
+    JSON.stringify({
+      api_key: FAKE_KEY,
+      refresh_token: FAKE_REFRESH,
+    }),
+  ].join(" ");
+  const cleaned = redact(text, FAKE_KEY, FAKE_ACCESS, FAKE_REFRESH);
+  assert.ok(!cleaned.includes(FAKE_KEY));
+  assert.ok(!cleaned.includes(FAKE_ACCESS));
+  assert.ok(!cleaned.includes(FAKE_REFRESH));
+  assert.match(cleaned, /\[redacted\]/);
+  assert.equal(cleanToken(' "quoted-token" '), "quoted-token");
 });
