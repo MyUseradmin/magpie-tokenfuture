@@ -6,6 +6,7 @@ Magpie 的 TokenFuture 供应商插件（OpenAI Chat Completions 兼容）。
 
 - 用 API Key 接入对话：动态读取 `GET {baseUrl}/models`，失败时回退内置模型；流式输出和工具调用由 Magpie 的 `@ai-sdk/openai-compatible` 通道处理。
 - 浏览器弹窗登录：在独立登录窗口登录 TokenFuture，自动导入可用 API Key 与网页会话，由 Magpie 自动刷新并执行每日签到。
+- 余额展示：优先用 API Key 读取 `GET {baseUrl}/usage` 的 `balance`；没有 API Key 或该接口不可用时，用网页会话读取 `GET /api/v1/auth/me` 的余额，在资源看板显示为「账户余额 $x.xx」。
 - `401/403` 直接暴露为登录失效，不伪装成模型回退；签到遇到验证码不会绕过。
 
 ## 安装
@@ -54,10 +55,10 @@ TokenFuture 的签到接口只接受网页登录态，不接受 API Key。推荐
 2. 环境变量：`TOKENFUTURE_BASE_URL=https://你的域名/v1`
 3. `providers.json` 里的 `provider.tokenfuture.api`
 
-地址必须是 HTTPS、不带自定义端口、不带账号信息和查询参数。该配置只影响对话与模型列表，不影响固定的签到接口。
+地址必须是 HTTPS、不带自定义端口、不带账号信息和查询参数。该配置只影响对话、模型列表和 API Key 的余额查询；签到和网页会话余额固定请求 `https://tokenfuture.si/api/v1`。
 
 ## 说明
 
 - 模型能力（推理、视觉、temperature）按模型 id 推断；上游未上报的上下文上限与价格保持 0，不做猜测。
-- 没有额度接口，因此不显示额度卡片。
+- 余额来自账户的 `balance` 字段，按网站相同的 `$x.xx` 格式显示；未返回有效余额时显示读取错误，不猜测数字。
 - 测试：`npm test`；语法检查：`npm run check`。

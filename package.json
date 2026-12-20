@@ -1,7 +1,7 @@
 {
   "name": "magpie-tokenfuture",
-  "version": "0.3.1",
-  "description": "Magpie provider plugin for TokenFuture: OpenAI-compatible chat with browser sign-in and daily check-in.",
+  "version": "0.4.0",
+  "description": "Magpie provider plugin for TokenFuture: OpenAI-compatible chat with browser sign-in, balance display and daily check-in.",
   "type": "module",
   "main": "./index.mjs",
   "exports": "./index.mjs",
@@ -30,8 +30,8 @@
       "baseUrl": "https://tokenfuture.si/v1"
     },
     "summary": {
-      "zh": "填入 API Key 即可对话；选择「TokenFuture 网页登录（自动签到）」会打开独立登录窗口，登录后自动导入账号并每日签到。",
-      "en": "Paste an API key for chat, or use browser sign-in to open a login window and automatically import the account for daily check-in."
+      "zh": "填入 API Key 即可对话；选择「TokenFuture 网页登录（自动签到）」会打开独立登录窗口，登录后自动导入账号、显示账户余额并每日签到。",
+      "en": "Paste an API key for chat, or use browser sign-in to open a login window and automatically import the account, show its balance and run daily check-in."
     }
   }
 }

@@ -26,10 +26,12 @@ const {
   cleanToken,
   redact,
   findLoginBrowser,
+  formatUsd,
   parseLoginUser,
   pickAvailableGroup,
   profileHasLogin,
   rankApiKeys,
+  usageSnapshot,
 } = _test;
 
 const FAKE_KEY = ["sk", "test", "tokenfuture", "0000"].join("-");
@@ -863,6 +865,159 @@ test("auth.refresh rotates credentials and marks only explicit refusals as expir
       },
     );
   }
+});
+
+test("auth.usage reads the account balance with the API key", async () => {
+  const calls = [];
+  const plugin = createTokenFuturePlugin({
+    env: {},
+    fetchImpl: queuedFetch(
+      [jsonResponse(200, { balance: 21.67490242, isValid: true })],
+      calls,
+    ),
+  });
+  const usage = await plugin.auth.usage(async () => ({
+    type: "api",
+    key: FAKE_KEY,
+  }));
+  assert.deepEqual(usage, {
+    balance: "$21.67",
+    windows: [
+      {
+        name: "账户余额",
+        unit: "USD",
+        balance: 21.67490242,
+        balanceText: "$21.67",
+      },
+    ],
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, `${DEFAULT_BASE}/usage`);
+  assert.equal(calls[0].init.method, "GET");
+  assert.equal(calls[0].init.redirect, "error");
+  assert.equal(calls[0].init.headers.authorization, `Bearer ${FAKE_KEY}`);
+});
+
+test("auth.usage falls back to the web session when /usage is unavailable", async () => {
+  const calls = [];
+  const plugin = createTokenFuturePlugin({
+    env: {},
+    fetchImpl: queuedFetch(
+      [
+        jsonResponse(404, { message: "not found" }),
+        envelope({ id: 1, balance: 1.48628993 }),
+      ],
+      calls,
+    ),
+  });
+  const usage = await plugin.auth.usage(async () => WEB_AUTH);
+  assert.equal(usage.balance, "$1.49");
+  assert.equal(usage.windows.length, 1);
+  assert.equal(usage.windows[0].name, "账户余额");
+  assert.equal(usage.windows[0].balance, 1.48628993);
+  assert.equal(usage.windows[0].balanceText, "$1.49");
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].url, `${DEFAULT_BASE}/usage`);
+  assert.equal(calls[1].url, `${WEB_API}/auth/me`);
+  assert.equal(calls[1].init.headers.authorization, `Bearer ${FAKE_ACCESS}`);
+});
+
+test("auth.usage renews an expired web session and reports the renewal", async () => {
+  const calls = [];
+  const auth = {
+    type: "oauth",
+    access: "stale-access-value",
+    refresh: FAKE_REFRESH,
+    expires: Date.now() + 3_600_000,
+  };
+  const store = makeAuthClient(auth);
+  const plugin = createTokenFuturePlugin(
+    {
+      env: {},
+      fetchImpl: queuedFetch(
+        [
+          jsonResponse(401, { code: "INVALID_TOKEN", message: "Invalid token" }),
+          envelope(refreshPayload()),
+          envelope({ id: 1, balance: 3 }),
+        ],
+        calls,
+      ),
+    },
+    { client: store.client },
+  );
+  const usage = await plugin.auth.usage(async () => auth);
+  assert.equal(usage.balance, "$3.00");
+  assert.equal(usage.signIn, "renewed");
+  assert.equal(calls.length, 3);
+  assert.equal(calls[0].url, `${WEB_API}/auth/me`);
+  assert.equal(calls[1].url, `${WEB_API}/auth/refresh`);
+  assert.equal(calls[2].url, `${WEB_API}/auth/me`);
+  assert.equal(calls[2].init.headers.authorization, `Bearer ${ROTATED_ACCESS}`);
+  assert.equal(store.stored.access, ROTATED_ACCESS);
+  assert.equal(store.stored.refresh, ROTATED_REFRESH);
+});
+
+test("auth.usage marks an invalid API-key-only account as expired", async () => {
+  const calls = [];
+  const plugin = createTokenFuturePlugin({
+    env: {},
+    fetchImpl: queuedFetch(
+      [
+        jsonResponse(401, {
+          code: "INVALID_API_KEY",
+          message: "Invalid API key",
+        }),
+      ],
+      calls,
+    ),
+  });
+  const usage = await plugin.auth.usage(async () => ({
+    type: "api",
+    key: FAKE_KEY,
+  }));
+  assert.equal(usage.signIn, "expired");
+  assert.deepEqual(usage.windows, []);
+  assert.ok(usage.error.length > 0);
+  assert.ok(!usage.error.includes(FAKE_KEY));
+  assert.equal(calls.length, 1);
+});
+
+test("auth.usage rejects missing or malformed balances safely", async () => {
+  const malformed = createTokenFuturePlugin({
+    env: {},
+    fetchImpl: queuedFetch([
+      jsonResponse(200, { balance: "not-a-number", isValid: true }),
+    ]),
+  });
+  const bad = await malformed.auth.usage(async () => ({
+    type: "api",
+    key: FAKE_KEY,
+  }));
+  assert.deepEqual(bad.windows, []);
+  assert.match(bad.error, /余额|额度/);
+
+  const anonymous = createTokenFuturePlugin({ env: {} });
+  const missing = await anonymous.auth.usage(async () => undefined);
+  assert.equal(missing.signIn, "expired");
+  assert.deepEqual(missing.windows, []);
+});
+
+test("usage helpers format USD balances like the TokenFuture dashboard", () => {
+  assert.equal(formatUsd(21.67490242), "$21.67");
+  assert.equal(formatUsd(0), "$0.00");
+  assert.equal(formatUsd(-1), "");
+  assert.deepEqual(usageSnapshot(1.48628993), {
+    balance: "$1.49",
+    windows: [
+      {
+        name: "账户余额",
+        unit: "USD",
+        balance: 1.48628993,
+        balanceText: "$1.49",
+      },
+    ],
+  });
+  assert.equal(usageSnapshot("bad"), null);
 });
 
 test("auth.same merges API-key and web-session sign-ins for the same account", async () => {

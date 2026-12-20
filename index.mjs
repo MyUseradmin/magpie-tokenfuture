@@ -18,7 +18,7 @@ const WEBSITE = "https://tokenfuture.si";
 const WEB_API = "https://tokenfuture.si/api/v1";
 const LOGIN_URL = `${WEBSITE}/login`;
 const SDK = "@ai-sdk/openai-compatible";
-const VERSION = "0.3.1";
+const VERSION = "0.4.0";
 const FELL_BACK = Symbol.for("magpie.fellBack");
 const FELL_BACK_WHY = Symbol.for("magpie.fellBackWhy");
 const CATALOG_TIMEOUT_MS = 15_000;
@@ -1300,6 +1300,184 @@ async function acquireApiKey({ session, fetchImpl, signal }) {
   return { key: createdKey, session: current };
 }
 
+const USD_FORMAT = new Intl.NumberFormat("en-US", {
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+});
+
+function formatUsd(value) {
+  const amount = Number(value);
+  if (!Number.isFinite(amount) || amount < 0) return "";
+  return `$${USD_FORMAT.format(amount)}`;
+}
+
+function usageSnapshot(balance, extra = {}) {
+  const amount = Number(balance);
+  if (!Number.isFinite(amount) || amount < 0) return null;
+  const text = formatUsd(amount);
+  return {
+    balance: text,
+    windows: [
+      {
+        name: "账户余额",
+        unit: "USD",
+        balance: amount,
+        balanceText: text,
+      },
+    ],
+    ...extra,
+  };
+}
+
+async function fetchApiKeyUsage({ base, key, fetchImpl, signal }) {
+  let response;
+  try {
+    response = await fetchImpl(`${base}/usage`, {
+      method: "GET",
+      redirect: "error",
+      headers: {
+        accept: "application/json",
+        authorization: `Bearer ${key}`,
+        "user-agent": `magpie-tokenfuture/${VERSION}`,
+      },
+      signal: requestSignal(signal),
+    });
+  } catch {
+    if (signal?.aborted) {
+      throw Object.assign(new Error("已取消"), { name: "AbortError" });
+    }
+    throw new Error(redact("无法连接 TokenFuture 额度服务", key));
+  }
+  const payload = await readJson(response);
+  if (!response.ok) {
+    const detail = failureDetail(payload);
+    const error = new Error(
+      redact(
+        `TokenFuture /usage 返回 HTTP ${response.status}${detail ? `，${detail}` : ""}`,
+        key,
+      ),
+    );
+    error.status = response.status;
+    throw attachFailure(error, payload);
+  }
+  if (payload && typeof payload === "object" && payload.isValid === false) {
+    throw Object.assign(new Error("TokenFuture API Key 无效"), { status: 401 });
+  }
+  const snapshot =
+    usageSnapshot(payload?.balance) ?? usageSnapshot(payload?.data?.balance);
+  if (!snapshot) throw new Error("TokenFuture /usage 没有返回有效余额");
+  return snapshot;
+}
+
+async function fetchWebUsage({ auth, client, fetchImpl, signal, secrets }) {
+  const budget = { used: false, renewed: false };
+  const result = await requestWithWebSession({
+    path: "/auth/me",
+    method: "GET",
+    current: { ...auth },
+    budget,
+    client,
+    fetchImpl,
+    secrets,
+    signal,
+    operation: "读取额度",
+  });
+  const snapshot = usageSnapshot(result.data?.balance);
+  if (!snapshot) throw new Error("TokenFuture /auth/me 没有返回有效余额");
+  return { snapshot, renewed: budget.renewed };
+}
+
+async function readUsage({ auth, client, fetchImpl, options, env, signal }) {
+  const hasWeb =
+    (typeof auth?.refresh === "string" && auth.refresh.trim().length > 0) ||
+    (typeof auth?.access === "string" && auth.access.trim().length > 0);
+  const secrets = [auth?.key, auth?.access, auth?.refresh].filter(Boolean);
+  let lastError = null;
+
+  if (typeof auth?.key === "string" && auth.key.trim()) {
+    try {
+      const base = resolveBase(options, undefined, env);
+      return await fetchApiKeyUsage({
+        base,
+        key: auth.key,
+        fetchImpl,
+        signal,
+      });
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      lastError = error;
+      if (!hasWeb) throw error;
+    }
+  }
+
+  if (hasWeb) {
+    try {
+      const web = await fetchWebUsage({
+        auth,
+        client,
+        fetchImpl,
+        signal,
+        secrets,
+      });
+      return web.renewed
+        ? { ...web.snapshot, signIn: "renewed" }
+        : web.snapshot;
+    } catch (error) {
+      lastError = error;
+    }
+  }
+
+  throw lastError ?? new Error("TokenFuture 账号没有可用的额度凭据");
+}
+
+async function runUsage({
+  auth,
+  client,
+  fetchImpl,
+  options,
+  env,
+  signal,
+}) {
+  if (!auth) {
+    return { error: "请先登录 TokenFuture", windows: [], signIn: "expired" };
+  }
+  const secrets = [auth.key, auth.access, auth.refresh].filter(Boolean);
+  try {
+    const snapshot = await readUsage({
+      auth,
+      client,
+      fetchImpl,
+      options,
+      env,
+      signal,
+    });
+    return snapshot;
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    const expired =
+      error?.signIn === "expired" ||
+      error?.status === 401 ||
+      isInvalidAccess(error);
+    const message = cleanMessage(
+      redact(
+        error?.message ||
+          (expired
+            ? "TokenFuture 登录已失效，请在 Magpie 中重新登录 TokenFuture"
+            : "TokenFuture 额度读取失败"),
+        ...secrets,
+      ),
+      expired
+        ? "TokenFuture 登录已失效，请在 Magpie 中重新登录 TokenFuture"
+        : "TokenFuture 额度读取失败",
+    );
+    return {
+      error: message,
+      windows: [],
+      ...(expired ? { signIn: "expired" } : {}),
+    };
+  }
+}
+
 async function saveAuthRecord(client, record) {
   if (typeof client?.auth?.set !== "function") {
     throw new Error(
@@ -1772,6 +1950,17 @@ export function createTokenFuturePlugin(options = {}, context = {}) {
           headers: { "user-agent": `magpie-tokenfuture/${VERSION}` },
         };
       },
+      async usage(getAuth, _provider, usageOptions = {}) {
+        const auth = await getAuth().catch(() => undefined);
+        return runUsage({
+          auth,
+          client,
+          fetchImpl,
+          options,
+          env,
+          signal: usageOptions?.signal,
+        });
+      },
       async checkin(getAuth) {
         const auth = await getAuth().catch(() => undefined);
         return runCheckin({
@@ -1834,6 +2023,7 @@ export const _test = {
   cleanToken,
   redact,
   findLoginBrowser,
+  formatUsd,
   launchLoginBrowser,
   parseLoginUser,
   pickAvailableGroup,
@@ -1842,4 +2032,5 @@ export const _test = {
   readStoredLoginTokens,
   refreshWebSession,
   runCheckin,
+  usageSnapshot,
 };
