@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import TokenFutureDefault, {
   createTokenFuturePlugin,
@@ -24,6 +27,7 @@ const {
   redact,
   findLoginBrowser,
   parseLoginUser,
+  profileHasLogin,
   rankApiKeys,
 } = _test;
 
@@ -645,6 +649,20 @@ test("browser sign-in helpers pick browsers, users and ranked API keys", () => {
     ]),
     ["sk-newer-key", "sk-older-key", "sk-fresh-key"],
   );
+});
+
+test("profileHasLogin detects a stored refresh token in the login profile", () => {
+  const root = mkdtempSync(join(tmpdir(), "tokenfuture-login-test-"));
+  try {
+    const dir = join(root, "Default", "Local Storage", "leveldb");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "000003.log"), "no session yet");
+    assert.equal(profileHasLogin(root), false);
+    writeFileSync(join(dir, "000003.log"), "\u0001refresh_token");
+    assert.equal(profileHasLogin(root), true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("auth.same matches accounts by uid even when keys differ", () => {

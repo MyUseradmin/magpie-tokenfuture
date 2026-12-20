@@ -1,6 +1,13 @@
 import { createHash } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+} from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -18,7 +25,7 @@ const CATALOG_TIMEOUT_MS = 15_000;
 const WEB_TIMEOUT_MS = 15_000;
 const MAX_MODELS = 500;
 const LOGIN_WAIT_MS = 300_000;
-const LOGIN_POLL_MS = 1_200;
+const LOGIN_POLL_MS = 500;
 
 const WINDOWS_BROWSER_PATHS = Object.freeze([
   ["Google", "Chrome", "Application", "chrome.exe"],
@@ -636,47 +643,185 @@ async function openLoginCdp(
   };
 }
 
-async function loginPageTarget(port) {
+async function cdpPageTarget(port) {
   const response = await fetch(`http://127.0.0.1:${port}/json/list`, {
     signal: AbortSignal.timeout(3_000),
   });
-  if (!response.ok) throw new Error(`登录窗口调试端口返回 HTTP ${response.status}`);
+  if (!response.ok) throw new Error(`浏览器调试端口返回 HTTP ${response.status}`);
   const pages = await response.json();
   const targets = Array.isArray(pages)
     ? pages.filter((page) => page?.type === "page" && page?.webSocketDebuggerUrl)
     : [];
   return (
-    targets.find((page) =>
-      /^https:\/\/tokenfuture\.si(?:\/|$)/i.test(String(page.url ?? "")),
-    ) ?? null
+    targets.find(
+      (page) => !String(page.url ?? "").startsWith("devtools://"),
+    ) ??
+    targets[0] ??
+    null
   );
 }
 
-async function readLoginTokens(webSocketUrl) {
+async function readProfileLoginTokens(webSocketUrl) {
   const cdp = await openLoginCdp(webSocketUrl);
   try {
-    const result = await cdp.send(
-      "Runtime.evaluate",
-      {
-        expression:
-          '(() => { try { return JSON.stringify({ refresh: localStorage.getItem("refresh_token") || "", user: localStorage.getItem("auth_user") || "" }); } catch { return ""; } })()',
-        returnByValue: true,
-      },
-      { callTimeoutMs: 4_000 },
-    );
-    const raw = result?.result?.value;
-    if (typeof raw !== "string" || !raw) return null;
-    let parsed;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      return null;
+    await cdp.send("Network.enable", {}, { callTimeoutMs: 3_000 }).catch(() => {});
+    // 屏蔽站点自身脚本后再加载同源页面：只拿到 origin 读取 localStorage，
+    // 避免页面脚本在后台刷新令牌导致刚读到的 refresh_token 失效。
+    await cdp
+      .send(
+        "Network.setBlockedURLs",
+        { urls: ["*/assets/*"] },
+        { callTimeoutMs: 3_000 },
+      )
+      .catch(() => {});
+    await cdp.send("Page.enable", {}, { callTimeoutMs: 3_000 }).catch(() => {});
+    await cdp
+      .send("Page.navigate", { url: LOGIN_URL }, { callTimeoutMs: 6_000 })
+      .catch(() => {});
+    const deadline = Date.now() + 8_000;
+    while (Date.now() < deadline) {
+      try {
+        const result = await cdp.send(
+          "Runtime.evaluate",
+          {
+            expression:
+              '(() => { try { return JSON.stringify({ refresh: localStorage.getItem("refresh_token") || "", user: localStorage.getItem("auth_user") || "" }); } catch { return ""; } })()',
+            returnByValue: true,
+          },
+          { callTimeoutMs: 3_000 },
+        );
+        const raw = result?.result?.value;
+        if (typeof raw === "string" && raw) {
+          let parsed;
+          try {
+            parsed = JSON.parse(raw);
+          } catch {
+            parsed = null;
+          }
+          const refresh = cleanToken(parsed?.refresh);
+          if (refresh) {
+            return { refresh, userId: parseLoginUser(parsed?.user) };
+          }
+        }
+      } catch {}
+      await pause(300);
     }
-    const refresh = cleanToken(parsed?.refresh);
-    if (!refresh) return null;
-    return { refresh, userId: parseLoginUser(parsed?.user) };
+    return null;
   } finally {
     cdp.close();
+  }
+}
+
+function profileHasLogin(profile) {
+  const dir = join(profile, "Default", "Local Storage", "leveldb");
+  let names = [];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return false;
+  }
+  const utf16Key = Buffer.from("refresh_token", "utf16le");
+  for (const name of names) {
+    if (!/\.(?:log|ldb)$/i.test(name)) continue;
+    try {
+      const data = readFileSync(join(dir, name));
+      if (data.includes("refresh_token") || data.includes(utf16Key)) {
+        return true;
+      }
+    } catch {}
+  }
+  return false;
+}
+
+function closeBrowserGracefully(child, platform) {
+  if (!child || (child.exitCode !== null && child.exitCode !== undefined)) return;
+  if (platform === "win32" && child.pid) {
+    try {
+      execFileSync("taskkill", ["/PID", String(child.pid)], { stdio: "ignore" });
+      return;
+    } catch {}
+  }
+  try {
+    child.kill("SIGTERM");
+  } catch {}
+}
+
+async function stopDebugBrowser(port, child, platform) {
+  if (port) {
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/json/version`, {
+        signal: AbortSignal.timeout(1_500),
+      });
+      if (response.ok) {
+        const payload = await response.json();
+        if (payload?.webSocketDebuggerUrl) {
+          const cdp = await openLoginCdp(payload.webSocketDebuggerUrl, {
+            timeoutMs: 2_000,
+          });
+          try {
+            await cdp.send("Browser.close", {}, { callTimeoutMs: 1_500 });
+          } catch {} finally {
+            cdp.close();
+          }
+        }
+      }
+    } catch {}
+  }
+  await pause(200);
+  if (child && (child.exitCode === null || child.exitCode === undefined)) {
+    killBrowserTree(child, platform);
+    await pause(200);
+  }
+}
+
+async function readStoredLoginTokens({
+  executable,
+  profile,
+  platform = process.platform,
+  spawnProcess = spawn,
+  signal,
+}) {
+  try {
+    rmSync(join(profile, "DevToolsActivePort"), { force: true });
+  } catch {}
+  const args = [
+    "--headless=new",
+    "--disable-gpu",
+    "--remote-debugging-port=0",
+    "--remote-allow-origins=*",
+    `--user-data-dir=${profile}`,
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-sync",
+    "--disable-extensions",
+    "--disable-background-networking",
+    "about:blank",
+  ];
+  const child = spawnProcess(executable, args, {
+    stdio: "ignore",
+    windowsHide: true,
+  });
+  let spawnError = null;
+  child?.on?.("error", (error) => {
+    spawnError = error;
+  });
+  const controller = new AbortController();
+  const forwardAbort = () => controller.abort(signal?.reason);
+  if (signal?.aborted) controller.abort(signal.reason);
+  else signal?.addEventListener?.("abort", forwardAbort, { once: true });
+  let port = 0;
+  try {
+    port = await waitForDebugPort(profile, {
+      signal: controller.signal,
+      child,
+      getSpawnError: () => spawnError,
+    });
+    const target = await cdpPageTarget(port);
+    if (!target?.webSocketDebuggerUrl) return null;
+    return await readProfileLoginTokens(target.webSocketDebuggerUrl);
+  } finally {
+    signal?.removeEventListener?.("abort", forwardAbort);
+    await stopDebugBrowser(port, child, platform);
   }
 }
 
@@ -750,16 +895,14 @@ async function launchLoginBrowser({
   const root = loginProfileRoot(env, platform);
   mkdirSync(root, { recursive: true });
   const profile = mkdtempSync(join(root, "magpie-tokenfuture-login-"));
+  // 登录窗口按普通浏览器启动：不带远程调试端口，避免触发人机验证自动失败。
   const args = [
-    "--remote-debugging-port=0",
-    "--remote-allow-origins=*",
     `--user-data-dir=${profile}`,
     "--no-first-run",
     "--no-default-browser-check",
-    "--disable-features=Translate",
-    "--disable-background-networking",
     "--disable-sync",
     "--disable-extensions",
+    "--disable-background-mode",
     "--new-window",
     url,
   ];
@@ -771,60 +914,32 @@ async function launchLoginBrowser({
   child?.on?.("error", (error) => {
     spawnError = error;
   });
-  const controller = new AbortController();
-  const forwardAbort = () => controller.abort(signal?.reason);
-  if (signal?.aborted) controller.abort(signal.reason);
-  else signal?.addEventListener?.("abort", forwardAbort, { once: true });
-
-  let port = 0;
-  try {
-    port = await waitForDebugPort(profile, {
-      signal: controller.signal,
-      child,
-      getSpawnError: () => spawnError,
-    });
-  } catch (error) {
-    controller.abort();
-    signal?.removeEventListener?.("abort", forwardAbort);
-    killBrowserTree(child, platform);
-    await removeLoginProfile(profile);
-    throw error;
-  }
 
   let stopped = false;
+  let loginSeen = false;
+  let closing = false;
+  let forced = false;
+  let closeAt = 0;
+  let phase = "login";
+  const exited = () =>
+    !child || (child.exitCode !== null && child.exitCode !== undefined);
+  const onAbort = () => {
+    void stop();
+  };
+
   async function stop() {
     if (stopped) return;
     stopped = true;
-    signal?.removeEventListener?.("abort", forwardAbort);
-    controller.abort();
-    try {
-      const response = await fetch(`http://127.0.0.1:${port}/json/version`, {
-        signal: AbortSignal.timeout(1_500),
-      });
-      if (response.ok) {
-        const payload = await response.json();
-        if (payload?.webSocketDebuggerUrl) {
-          const cdp = await openLoginCdp(payload.webSocketDebuggerUrl, {
-            timeoutMs: 2_000,
-          });
-          try {
-            await cdp.send("Browser.close", {}, { callTimeoutMs: 1_500 });
-          } catch {} finally {
-            cdp.close();
-          }
-        }
-      }
-    } catch {}
-    await pause(200);
-    if (child && (child.exitCode === null || child.exitCode === undefined)) {
+    signal?.removeEventListener?.("abort", onAbort);
+    if (!exited()) {
       killBrowserTree(child, platform);
+      await pause(250);
     }
-    await pause(200);
-    await removeLoginProfile(profile);
+    if (phase !== "reading") await removeLoginProfile(profile);
   }
 
   if (signal?.aborted) void stop();
-  else signal?.addEventListener?.("abort", () => void stop(), { once: true });
+  else signal?.addEventListener?.("abort", onAbort, { once: true });
 
   async function waitForTokens({
     signal: waitSignal = signal,
@@ -832,36 +947,68 @@ async function launchLoginBrowser({
     intervalMs = LOGIN_POLL_MS,
   } = {}) {
     const deadline = Date.now() + timeoutMs;
-    let lastError = "";
-    while (Date.now() < deadline) {
-      if (stopped || controller.signal.aborted || waitSignal?.aborted) {
-        throw new Error("登录已取消");
+    try {
+      while (Date.now() < deadline) {
+        if (spawnError) {
+          throw new Error(
+            `登录窗口启动失败：${cleanMessage(spawnError?.message || spawnError, "未知错误")}`,
+          );
+        }
+        if (stopped || waitSignal?.aborted) throw new Error("登录已取消");
+        if (!loginSeen && profileHasLogin(profile)) {
+          loginSeen = true;
+          closing = true;
+          closeAt = Date.now();
+          closeBrowserGracefully(child, platform);
+        }
+        if (exited()) break;
+        if (closing && !forced && Date.now() - closeAt > 4_000) {
+          forced = true;
+          killBrowserTree(child, platform);
+        }
+        await pause(intervalMs);
       }
-      if (spawnError) {
+      if (!exited()) throw new Error("等待 TokenFuture 登录超时，请重试");
+      if (stopped || waitSignal?.aborted) throw new Error("登录已取消");
+      await pause(500);
+      phase = "reading";
+      let tokens = null;
+      let lastError = null;
+      for (let attempt = 0; attempt < 2 && !tokens; attempt += 1) {
+        if (attempt) await pause(800);
+        try {
+          tokens = await readStoredLoginTokens({
+            executable,
+            profile,
+            platform,
+            spawnProcess,
+            signal: waitSignal,
+          });
+        } catch (error) {
+          if (waitSignal?.aborted) throw error;
+          lastError = error;
+        }
+      }
+      if (!tokens) {
+        if (lastError) throw lastError;
         throw new Error(
-          `登录窗口启动失败：${cleanMessage(spawnError?.message || spawnError, "未知错误")}`,
+          "登录窗口已关闭，但没有检测到 TokenFuture 登录状态；请重新打开并完成登录",
         );
       }
-      if (child && child.exitCode !== undefined && child.exitCode !== null) {
-        throw new Error("登录窗口已关闭，未完成登录");
+      return tokens;
+    } finally {
+      stopped = true;
+      phase = "done";
+      signal?.removeEventListener?.("abort", onAbort);
+      if (!exited()) {
+        killBrowserTree(child, platform);
+        await pause(200);
       }
-      try {
-        const target = await loginPageTarget(port);
-        if (target?.webSocketDebuggerUrl) {
-          const tokens = await readLoginTokens(target.webSocketDebuggerUrl);
-          if (tokens) return tokens;
-        }
-      } catch (error) {
-        lastError = String(error?.message ?? error);
-      }
-      await pause(intervalMs);
+      await removeLoginProfile(profile);
     }
-    throw new Error(
-      `等待 TokenFuture 登录超时${lastError ? `（${cleanMessage(lastError, "登录窗口未就绪")}）` : ""}`,
-    );
   }
 
-  return { url, port, profile, stop, waitForTokens };
+  return { url, profile, stop, waitForTokens };
 }
 
 function rankApiKeys(items) {
@@ -1288,7 +1435,7 @@ export function createTokenFuturePlugin(options = {}, context = {}) {
               opened: true,
               method: "auto",
               instructions:
-                "已打开独立的 TokenFuture 登录窗口；登录成功后窗口会自动关闭，无需复制任何内容。",
+                "已打开独立的 TokenFuture 登录窗口；登录成功后窗口会自动关闭（若未关闭，手动关闭窗口即可），无需复制任何内容。",
               close: () => browser.stop(),
               async callback(_code, { signal: callbackSignal = signal } = {}) {
                 let login = null;
@@ -1498,7 +1645,9 @@ export const _test = {
   findLoginBrowser,
   launchLoginBrowser,
   parseLoginUser,
+  profileHasLogin,
   rankApiKeys,
+  readStoredLoginTokens,
   refreshWebSession,
   runCheckin,
 };
