@@ -1,17 +1,49 @@
 import { createHash } from "node:crypto";
+import { execFileSync, spawn } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
 
 const PROVIDER = "tokenfuture";
 const PROVIDER_NAME = "TokenFuture";
 const DEFAULT_BASE = "https://tokenfuture.si/v1";
 const WEBSITE = "https://tokenfuture.si";
 const WEB_API = "https://tokenfuture.si/api/v1";
+const LOGIN_URL = `${WEBSITE}/login`;
 const SDK = "@ai-sdk/openai-compatible";
-const VERSION = "0.2.0";
+const VERSION = "0.3.0";
 const FELL_BACK = Symbol.for("magpie.fellBack");
 const FELL_BACK_WHY = Symbol.for("magpie.fellBackWhy");
 const CATALOG_TIMEOUT_MS = 15_000;
 const WEB_TIMEOUT_MS = 15_000;
 const MAX_MODELS = 500;
+const LOGIN_WAIT_MS = 300_000;
+const LOGIN_POLL_MS = 1_200;
+
+const WINDOWS_BROWSER_PATHS = Object.freeze([
+  ["Google", "Chrome", "Application", "chrome.exe"],
+  ["Google", "Chrome SxS", "Application", "chrome.exe"],
+  ["Microsoft", "Edge", "Application", "msedge.exe"],
+  ["Chromium", "Application", "chrome.exe"],
+  ["BraveSoftware", "Brave-Browser", "Application", "brave.exe"],
+]);
+
+const MAC_BROWSERS = Object.freeze([
+  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+  "/Applications/Chromium.app/Contents/MacOS/Chromium",
+  "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+]);
+
+const LINUX_BROWSERS = Object.freeze([
+  "google-chrome",
+  "google-chrome-stable",
+  "chromium",
+  "chromium-browser",
+  "microsoft-edge",
+  "microsoft-edge-stable",
+  "brave-browser",
+]);
 
 const FALLBACK_IDS = Object.freeze([
   "gpt-6-luna",
@@ -236,7 +268,10 @@ async function webRequest({
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
       signal: requestSignal(signal),
     });
-  } catch {
+  } catch (error) {
+    if (signal?.aborted) {
+      throw Object.assign(new Error("登录已取消"), { name: "AbortError" });
+    }
     throw new Error(redact(`无法连接 TokenFuture ${operation}服务`, secrets));
   }
 
@@ -439,6 +474,491 @@ async function validateApiKey({ base, key, fetchImpl, signal }) {
       throw new Error("TokenFuture API Key 无效或没有模型访问权限");
     }
   }
+}
+
+function findLoginBrowser({
+  env = process.env,
+  platform = process.platform,
+  homeDirectory = homedir(),
+  fileExists = existsSync,
+} = {}) {
+  const override = String(env.TOKENFUTURE_BROWSER || env.MAGPIE_BROWSER || "").trim();
+  if (override) return fileExists(override) ? override : "";
+  if (platform === "win32") {
+    const roots = [
+      env.ProgramFiles,
+      env["ProgramFiles(x86)"],
+      env.LOCALAPPDATA,
+      join(homeDirectory, "AppData", "Local"),
+    ].filter(Boolean);
+    for (const root of roots) {
+      for (const parts of WINDOWS_BROWSER_PATHS) {
+        const file = join(String(root), ...parts);
+        if (fileExists(file)) return file;
+      }
+    }
+    return "";
+  }
+  if (platform === "darwin") {
+    for (const file of MAC_BROWSERS) if (fileExists(file)) return file;
+    return "";
+  }
+  for (const name of LINUX_BROWSERS) {
+    try {
+      const found = execFileSync("which", [name], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      }).trim();
+      if (found) return found;
+    } catch {}
+  }
+  for (const file of [
+    "/usr/bin/google-chrome",
+    "/usr/bin/google-chrome-stable",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+    "/usr/bin/microsoft-edge",
+    "/usr/bin/brave-browser",
+  ]) {
+    if (fileExists(file)) return file;
+  }
+  return "";
+}
+
+function loginProfileRoot(
+  env = process.env,
+  platform = process.platform,
+  dirExists = existsSync,
+) {
+  const configured = String(env.TOKENFUTURE_LOGIN_PROFILE_DIR || "").trim();
+  if (configured) return configured;
+  if (platform === "win32" && dirExists("D:\\Codex\\.tmp")) {
+    return "D:\\Codex\\.tmp";
+  }
+  return tmpdir();
+}
+
+function parseLoginUser(raw) {
+  try {
+    const user = JSON.parse(String(raw ?? ""));
+    const id = user?.id ?? user?.user_id;
+    return id === undefined || id === null || String(id).trim() === ""
+      ? ""
+      : String(id).trim();
+  } catch {
+    return "";
+  }
+}
+
+async function openLoginCdp(
+  webSocketUrl,
+  { timeoutMs = 5_000, WebSocketImpl = globalThis.WebSocket } = {},
+) {
+  if (typeof WebSocketImpl !== "function") {
+    throw new Error("当前运行时缺少 WebSocket，无法连接登录窗口");
+  }
+  const socket = new WebSocketImpl(webSocketUrl);
+  await new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn(value);
+    };
+    const timer = setTimeout(
+      () => finish(reject, new Error("登录窗口连接超时")),
+      timeoutMs,
+    );
+    socket.addEventListener("open", () => finish(resolve), { once: true });
+    socket.addEventListener(
+      "error",
+      () => finish(reject, new Error("登录窗口连接失败")),
+      { once: true },
+    );
+  });
+  let nextId = 0;
+  const pending = new Map();
+  socket.addEventListener("message", (event) => {
+    let message = null;
+    try {
+      message = JSON.parse(String(event.data));
+    } catch {
+      return;
+    }
+    const entry = message?.id ? pending.get(message.id) : null;
+    if (!entry) return;
+    pending.delete(message.id);
+    if (message.error) {
+      entry.reject(new Error(String(message.error.message || "登录窗口调试接口错误")));
+    } else {
+      entry.resolve(message.result);
+    }
+  });
+  socket.addEventListener("close", () => {
+    for (const entry of pending.values()) {
+      entry.reject(new Error("登录窗口已关闭"));
+    }
+    pending.clear();
+  });
+  return {
+    send(method, params = {}, { callTimeoutMs = 5_000 } = {}) {
+      return new Promise((resolve, reject) => {
+        const id = ++nextId;
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          reject(new Error("登录窗口响应超时"));
+        }, callTimeoutMs);
+        pending.set(id, {
+          resolve: (value) => {
+            clearTimeout(timer);
+            resolve(value);
+          },
+          reject: (error) => {
+            clearTimeout(timer);
+            reject(error);
+          },
+        });
+        try {
+          socket.send(JSON.stringify({ id, method, params }));
+        } catch (error) {
+          clearTimeout(timer);
+          pending.delete(id);
+          reject(error);
+        }
+      });
+    },
+    close() {
+      try {
+        socket.close();
+      } catch {}
+    },
+  };
+}
+
+async function loginPageTarget(port) {
+  const response = await fetch(`http://127.0.0.1:${port}/json/list`, {
+    signal: AbortSignal.timeout(3_000),
+  });
+  if (!response.ok) throw new Error(`登录窗口调试端口返回 HTTP ${response.status}`);
+  const pages = await response.json();
+  const targets = Array.isArray(pages)
+    ? pages.filter((page) => page?.type === "page" && page?.webSocketDebuggerUrl)
+    : [];
+  return (
+    targets.find((page) =>
+      /^https:\/\/tokenfuture\.si(?:\/|$)/i.test(String(page.url ?? "")),
+    ) ?? null
+  );
+}
+
+async function readLoginTokens(webSocketUrl) {
+  const cdp = await openLoginCdp(webSocketUrl);
+  try {
+    const result = await cdp.send(
+      "Runtime.evaluate",
+      {
+        expression:
+          '(() => { try { return JSON.stringify({ refresh: localStorage.getItem("refresh_token") || "", user: localStorage.getItem("auth_user") || "" }); } catch { return ""; } })()',
+        returnByValue: true,
+      },
+      { callTimeoutMs: 4_000 },
+    );
+    const raw = result?.result?.value;
+    if (typeof raw !== "string" || !raw) return null;
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+    const refresh = cleanToken(parsed?.refresh);
+    if (!refresh) return null;
+    return { refresh, userId: parseLoginUser(parsed?.user) };
+  } finally {
+    cdp.close();
+  }
+}
+
+function killBrowserTree(child, platform) {
+  try {
+    if (platform === "win32" && child?.pid) {
+      execFileSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+        stdio: "ignore",
+      });
+      return;
+    }
+    child?.kill?.("SIGKILL");
+  } catch {
+    try {
+      child?.kill?.();
+    } catch {}
+  }
+}
+
+async function removeLoginProfile(profile) {
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    try {
+      rmSync(profile, { recursive: true, force: true });
+      return;
+    } catch {
+      await pause(250);
+    }
+  }
+}
+
+async function waitForDebugPort(profile, { signal, child, getSpawnError }) {
+  const portFile = join(profile, "DevToolsActivePort");
+  const deadline = Date.now() + 20_000;
+  while (Date.now() < deadline) {
+    if (signal?.aborted) throw new Error("登录已取消");
+    const spawnError = getSpawnError();
+    if (spawnError) {
+      throw new Error(
+        `登录窗口启动失败：${cleanMessage(spawnError?.message || spawnError, "未知错误")}`,
+      );
+    }
+    if (child && child.exitCode !== undefined && child.exitCode !== null) {
+      throw new Error("登录窗口提前关闭，未完成登录");
+    }
+    if (existsSync(portFile)) {
+      try {
+        const [portLine = ""] = readFileSync(portFile, "utf8").split(/\r?\n/);
+        const port = Number(portLine);
+        if (Number.isInteger(port) && port > 0) return port;
+      } catch {}
+    }
+    await pause(120);
+  }
+  throw new Error("登录窗口没有正常启动");
+}
+
+async function launchLoginBrowser({
+  url = LOGIN_URL,
+  signal,
+  platform = process.platform,
+  env = process.env,
+  homeDirectory = homedir(),
+  spawnProcess = spawn,
+} = {}) {
+  const executable = findLoginBrowser({ env, platform, homeDirectory });
+  if (!executable) {
+    throw new Error(
+      "未找到 Chrome / Edge / Chromium，请改用「TokenFuture 网页会话（手动粘贴 refresh_token）」方式",
+    );
+  }
+  const root = loginProfileRoot(env, platform);
+  mkdirSync(root, { recursive: true });
+  const profile = mkdtempSync(join(root, "magpie-tokenfuture-login-"));
+  const args = [
+    "--remote-debugging-port=0",
+    "--remote-allow-origins=*",
+    `--user-data-dir=${profile}`,
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-features=Translate",
+    "--disable-background-networking",
+    "--disable-sync",
+    "--disable-extensions",
+    "--new-window",
+    url,
+  ];
+  const child = spawnProcess(executable, args, {
+    stdio: "ignore",
+    windowsHide: false,
+  });
+  let spawnError = null;
+  child?.on?.("error", (error) => {
+    spawnError = error;
+  });
+  const controller = new AbortController();
+  const forwardAbort = () => controller.abort(signal?.reason);
+  if (signal?.aborted) controller.abort(signal.reason);
+  else signal?.addEventListener?.("abort", forwardAbort, { once: true });
+
+  let port = 0;
+  try {
+    port = await waitForDebugPort(profile, {
+      signal: controller.signal,
+      child,
+      getSpawnError: () => spawnError,
+    });
+  } catch (error) {
+    controller.abort();
+    signal?.removeEventListener?.("abort", forwardAbort);
+    killBrowserTree(child, platform);
+    await removeLoginProfile(profile);
+    throw error;
+  }
+
+  let stopped = false;
+  async function stop() {
+    if (stopped) return;
+    stopped = true;
+    signal?.removeEventListener?.("abort", forwardAbort);
+    controller.abort();
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/json/version`, {
+        signal: AbortSignal.timeout(1_500),
+      });
+      if (response.ok) {
+        const payload = await response.json();
+        if (payload?.webSocketDebuggerUrl) {
+          const cdp = await openLoginCdp(payload.webSocketDebuggerUrl, {
+            timeoutMs: 2_000,
+          });
+          try {
+            await cdp.send("Browser.close", {}, { callTimeoutMs: 1_500 });
+          } catch {} finally {
+            cdp.close();
+          }
+        }
+      }
+    } catch {}
+    await pause(200);
+    if (child && (child.exitCode === null || child.exitCode === undefined)) {
+      killBrowserTree(child, platform);
+    }
+    await pause(200);
+    await removeLoginProfile(profile);
+  }
+
+  if (signal?.aborted) void stop();
+  else signal?.addEventListener?.("abort", () => void stop(), { once: true });
+
+  async function waitForTokens({
+    signal: waitSignal = signal,
+    timeoutMs = LOGIN_WAIT_MS,
+    intervalMs = LOGIN_POLL_MS,
+  } = {}) {
+    const deadline = Date.now() + timeoutMs;
+    let lastError = "";
+    while (Date.now() < deadline) {
+      if (stopped || controller.signal.aborted || waitSignal?.aborted) {
+        throw new Error("登录已取消");
+      }
+      if (spawnError) {
+        throw new Error(
+          `登录窗口启动失败：${cleanMessage(spawnError?.message || spawnError, "未知错误")}`,
+        );
+      }
+      if (child && child.exitCode !== undefined && child.exitCode !== null) {
+        throw new Error("登录窗口已关闭，未完成登录");
+      }
+      try {
+        const target = await loginPageTarget(port);
+        if (target?.webSocketDebuggerUrl) {
+          const tokens = await readLoginTokens(target.webSocketDebuggerUrl);
+          if (tokens) return tokens;
+        }
+      } catch (error) {
+        lastError = String(error?.message ?? error);
+      }
+      await pause(intervalMs);
+    }
+    throw new Error(
+      `等待 TokenFuture 登录超时${lastError ? `（${cleanMessage(lastError, "登录窗口未就绪")}）` : ""}`,
+    );
+  }
+
+  return { url, port, profile, stop, waitForTokens };
+}
+
+function rankApiKeys(items) {
+  return (Array.isArray(items) ? items : [])
+    .filter((item) => item && typeof item.key === "string")
+    .map((item) => ({ ...item, key: item.key.trim() }))
+    .filter((item) => item.key.length >= 8 && !/[*…]/.test(item.key))
+    .filter(
+      (item) =>
+        !item.status || String(item.status).toLowerCase() === "active",
+    )
+    .sort((a, b) => {
+      const used =
+        (Date.parse(b.last_used_at ?? "") || 0) -
+        (Date.parse(a.last_used_at ?? "") || 0);
+      if (used !== 0) return used;
+      return (
+        (Date.parse(b.created_at ?? "") || 0) -
+        (Date.parse(a.created_at ?? "") || 0)
+      );
+    })
+    .map((item) => item.key);
+}
+
+async function apiKeyWorks({ base, key, fetchImpl, signal }) {
+  if (signal?.aborted) throw new Error("登录已取消");
+  try {
+    await validateApiKey({ base, key, fetchImpl, signal });
+  } catch {
+    return false;
+  }
+  if (signal?.aborted) throw new Error("登录已取消");
+  return true;
+}
+
+async function callWithWebSession(session, call, { fetchImpl, signal }) {
+  try {
+    return { value: await call(session), session };
+  } catch (error) {
+    if (!isInvalidAccess(error)) throw error;
+    const next = await refreshWebSession(session.refresh, {
+      fetchImpl,
+      signal,
+    });
+    return { value: await call(next), session: next };
+  }
+}
+
+async function acquireApiKey({ session, base, fetchImpl, signal }) {
+  let current = session;
+  const call = (path, method, body) =>
+    callWithWebSession(
+      current,
+      (active) =>
+        webRequest({
+          path,
+          method,
+          ...(body !== undefined ? { body } : {}),
+          access: active.access,
+          operation: method === "POST" ? "创建 API Key" : "读取 API Key",
+          fetchImpl,
+          secrets: [current.refresh, active.access, active.refresh].filter(
+            Boolean,
+          ),
+          signal,
+        }),
+      { fetchImpl, signal },
+    ).then((result) => {
+      current = result.session;
+      return result.value;
+    });
+
+  const listed = await call("/keys?page=1&page_size=100", "GET");
+  const items = Array.isArray(listed?.items)
+    ? listed.items
+    : Array.isArray(listed)
+      ? listed
+      : [];
+  for (const key of rankApiKeys(items)) {
+    if (await apiKeyWorks({ base, key, fetchImpl, signal })) {
+      return { key, session: current };
+    }
+  }
+
+  const created = await call("/keys", "POST", { name: "Magpie" });
+  const createdKey = cleanToken(created?.key);
+  if (!createdKey || /[*…]/.test(createdKey)) {
+    throw new Error(
+      "登录成功，但账户里没有可用的 API Key，自动创建也没有返回 API Key；请在 TokenFuture 网站创建一个 API Key 后再添加",
+    );
+  }
+  if (!(await apiKeyWorks({ base, key: createdKey, fetchImpl, signal }))) {
+    throw new Error(
+      "登录成功并创建了 API Key，但 TokenFuture 模型接口拒绝了它；请到 TokenFuture 网站检查 API Key",
+    );
+  }
+  return { key: createdKey, session: current };
 }
 
 async function saveAuthRecord(client, record) {
@@ -711,6 +1231,7 @@ export function createTokenFuturePlugin(options = {}, context = {}) {
   const env = options.env ?? process.env;
   const client = context.client ?? options.client;
   const magpie = context.magpie ?? options.magpie;
+  const launchBrowser = options.launchBrowser ?? launchLoginBrowser;
 
   return {
     config(config) {
@@ -743,9 +1264,88 @@ export function createTokenFuturePlugin(options = {}, context = {}) {
           placeholder: "粘贴 TokenFuture API Key（sk-...）",
         },
         {
+          type: "oauth",
+          label: "TokenFuture browser sign-in (auto check-in)",
+          labels: {
+            en: "Sign in to TokenFuture in a browser (auto check-in)",
+            zh: "TokenFuture 网页登录（自动签到）",
+          },
+          async authorize(_inputs, { signal } = {}) {
+            let browser;
+            try {
+              browser = await launchBrowser({ url: LOGIN_URL, signal });
+            } catch (error) {
+              return {
+                type: "failed",
+                error: cleanMessage(
+                  redact(error?.message || "无法打开 TokenFuture 登录窗口"),
+                  "无法打开 TokenFuture 登录窗口",
+                ),
+              };
+            }
+            return {
+              url: LOGIN_URL,
+              opened: true,
+              method: "auto",
+              instructions:
+                "已打开独立的 TokenFuture 登录窗口；登录成功后窗口会自动关闭，无需复制任何内容。",
+              close: () => browser.stop(),
+              async callback(_code, { signal: callbackSignal = signal } = {}) {
+                let login = null;
+                let acquired = null;
+                try {
+                  login = await browser.waitForTokens({ signal: callbackSignal });
+                  const session = await refreshWebSession(login.refresh, {
+                    fetchImpl,
+                    signal: callbackSignal,
+                    secrets: [login.refresh],
+                  });
+                  acquired = await acquireApiKey({
+                    session,
+                    base: resolveBase(options, undefined, env),
+                    fetchImpl,
+                    signal: callbackSignal,
+                  });
+                  const identity = login.userId
+                    ? `user:${login.userId}`
+                    : acquired.key;
+                  return {
+                    type: "success",
+                    key: acquired.key,
+                    access: acquired.session.access,
+                    refresh: acquired.session.refresh,
+                    expires: acquired.session.expires,
+                    accountId: `tf-${fingerprint(identity)}`,
+                    ...(login.userId ? { uid: String(login.userId) } : {}),
+                  };
+                } catch (error) {
+                  return {
+                    type: "failed",
+                    error: cleanMessage(
+                      redact(
+                        error?.message || "TokenFuture 登录失败",
+                        login?.refresh,
+                        acquired?.key,
+                        acquired?.session?.access,
+                        acquired?.session?.refresh,
+                      ),
+                      "TokenFuture 登录失败",
+                    ),
+                  };
+                } finally {
+                  await browser.stop();
+                }
+              },
+            };
+          },
+        },
+        {
           type: "api",
-          label: "TokenFuture web session (auto check-in)",
-          labels: { zh: "TokenFuture 网页会话（自动签到）" },
+          label: "TokenFuture web session (manual refresh_token)",
+          labels: {
+            en: "TokenFuture web session (paste refresh_token)",
+            zh: "TokenFuture 网页会话（手动粘贴 refresh_token）",
+          },
           prompts: [
             {
               type: "password",
@@ -812,6 +1412,9 @@ export function createTokenFuturePlugin(options = {}, context = {}) {
         const aKey = typeof a?.key === "string" ? a.key : "";
         const bKey = typeof b?.key === "string" ? b.key : "";
         if (aKey && bKey && aKey === bKey) return true;
+        const aUid = a?.uid === undefined || a?.uid === null ? "" : String(a.uid);
+        const bUid = b?.uid === undefined || b?.uid === null ? "" : String(b.uid);
+        if (aUid && bUid && aUid === bUid) return true;
         const aRefresh = typeof a?.refresh === "string" ? a.refresh : "";
         const bRefresh = typeof b?.refresh === "string" ? b.refresh : "";
         return Boolean(aRefresh && bRefresh && aRefresh === bRefresh);
@@ -878,6 +1481,7 @@ export default async function TokenFuturePlugin(ctx = {}, options = {}) {
 export const _test = {
   DEFAULT_BASE,
   WEB_API,
+  LOGIN_URL,
   FELL_BACK,
   FELL_BACK_WHY,
   FALLBACK_IDS,
@@ -891,6 +1495,10 @@ export const _test = {
   fallbackModels,
   cleanToken,
   redact,
+  findLoginBrowser,
+  launchLoginBrowser,
+  parseLoginUser,
+  rankApiKeys,
   refreshWebSession,
   runCheckin,
 };

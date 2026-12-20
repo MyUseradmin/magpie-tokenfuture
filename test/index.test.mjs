@@ -12,6 +12,7 @@ const TokenFuturePlugin = TokenFutureDefault;
 const {
   DEFAULT_BASE,
   WEB_API,
+  LOGIN_URL,
   FELL_BACK,
   FELL_BACK_WHY,
   FALLBACK_IDS,
@@ -21,6 +22,9 @@ const {
   fallbackModels,
   cleanToken,
   redact,
+  findLoginBrowser,
+  parseLoginUser,
+  rankApiKeys,
 } = _test;
 
 const FAKE_KEY = ["sk", "test", "tokenfuture", "0000"].join("-");
@@ -270,14 +274,16 @@ test("auth loader returns baseURL and key, empty without auth", async () => {
   assert.match(auth.headers["user-agent"], /^magpie-tokenfuture\//);
 });
 
-test("auth metadata exposes API key and web-session methods", async () => {
+test("auth metadata exposes API key, browser and manual web-session methods", async () => {
   const plugin = createTokenFuturePlugin({ env: {} });
   assert.equal(plugin.auth.provider, "tokenfuture");
-  assert.equal(plugin.auth.methods.length, 2);
+  assert.equal(plugin.auth.methods.length, 3);
   assert.equal(plugin.auth.methods[0].type, "api");
-  assert.equal(plugin.auth.methods[1].type, "api");
-  assert.equal(plugin.auth.methods[1].prompts.length, 2);
-  assert.equal(plugin.auth.methods[1].prompts[0].type, "password");
+  assert.equal(plugin.auth.methods[1].type, "oauth");
+  assert.equal(plugin.auth.methods[1].prompts, undefined);
+  assert.equal(plugin.auth.methods[2].type, "api");
+  assert.equal(plugin.auth.methods[2].prompts.length, 2);
+  assert.equal(plugin.auth.methods[2].prompts[0].type, "password");
   assert.equal(plugin.auth.rotating, true);
   assert.equal(plugin.auth.keepAlive, false);
 });
@@ -308,7 +314,7 @@ test("web-session sign-in validates refresh token and stores both credentials", 
       calls,
     ),
   });
-  const result = await plugin.auth.methods[1].authorize(
+  const result = await plugin.auth.methods[2].authorize(
     {
       apiKey: `  ${FAKE_KEY}  `,
       refreshToken: JSON.stringify(FAKE_REFRESH),
@@ -343,7 +349,7 @@ test("web-session sign-in rejects missing or expired refresh tokens safely", asy
       return jsonResponse(200, { data: [{ id: "gpt-5" }] });
     },
   });
-  const missing = await plugin.auth.methods[1].authorize(
+  const missing = await plugin.auth.methods[2].authorize(
     { apiKey: FAKE_KEY, refreshToken: "   " },
     {},
   );
@@ -361,7 +367,7 @@ test("web-session sign-in rejects missing or expired refresh tokens safely", asy
       }),
     ]),
   });
-  const expired = await failing.auth.methods[1].authorize(
+  const expired = await failing.auth.methods[2].authorize(
     { apiKey: FAKE_KEY, refreshToken: FAKE_REFRESH },
     {},
   );
@@ -380,7 +386,7 @@ test("web-session sign-in rejects an invalid API key before rotating the refresh
       calls,
     ),
   });
-  const result = await plugin.auth.methods[1].authorize(
+  const result = await plugin.auth.methods[2].authorize(
     { apiKey: FAKE_KEY, refreshToken: FAKE_REFRESH },
     {},
   );
@@ -400,12 +406,252 @@ test("web-session sign-in tolerates a transient model-list failure", async () =>
       envelope(refreshPayload()),
     ]),
   });
-  const result = await plugin.auth.methods[1].authorize(
+  const result = await plugin.auth.methods[2].authorize(
     { apiKey: FAKE_KEY, refreshToken: FAKE_REFRESH },
     {},
   );
   assert.equal(result.type, "success");
   assert.equal(result.key, FAKE_KEY);
+});
+
+function fakeBrowser({
+  tokens = { refresh: FAKE_REFRESH, userId: "42" },
+  waitError = null,
+  launchError = null,
+} = {}) {
+  const state = { launches: [], stops: 0 };
+  return {
+    state,
+    launchBrowser: async ({ url, signal } = {}) => {
+      if (launchError) throw launchError;
+      state.launches.push({ url, signal });
+      return {
+        url,
+        async waitForTokens() {
+          if (waitError) throw waitError;
+          return tokens;
+        },
+        async stop() {
+          state.stops += 1;
+        },
+      };
+    },
+  };
+}
+
+test("browser sign-in imports the newest active API key and web session", async () => {
+  const olderKey = ["sk", "older", "tokenfuture", "5555"].join("-");
+  const newestKey = ["sk", "newest", "tokenfuture", "6666"].join("-");
+  const calls = [];
+  const browser = fakeBrowser();
+  const plugin = createTokenFuturePlugin({
+    env: {},
+    launchBrowser: browser.launchBrowser,
+    fetchImpl: queuedFetch(
+      [
+        envelope(refreshPayload()),
+        envelope({
+          items: [
+            { key: "sk-inactive-7777", status: "inactive" },
+            { key: "sk-masked…8888", status: "active" },
+            {
+              key: olderKey,
+              status: "active",
+              last_used_at: "2026-12-18T08:00:00Z",
+            },
+            {
+              key: newestKey,
+              status: "active",
+              last_used_at: "2026-12-19T08:00:00Z",
+            },
+          ],
+        }),
+        jsonResponse(200, { data: [{ id: "gpt-5" }] }),
+      ],
+      calls,
+    ),
+  });
+
+  const started = await plugin.auth.methods[1].authorize({}, {});
+  assert.equal(started.type, undefined);
+  assert.equal(started.url, LOGIN_URL);
+  assert.equal(started.opened, true);
+  assert.equal(started.method, "auto");
+  assert.equal(typeof started.callback, "function");
+  assert.equal(browser.state.launches.length, 1);
+  assert.equal(browser.state.launches[0].url, LOGIN_URL);
+
+  const result = await started.callback(undefined, {});
+  assert.equal(result.type, "success");
+  assert.equal(result.key, newestKey);
+  assert.equal(result.access, ROTATED_ACCESS);
+  assert.equal(result.refresh, ROTATED_REFRESH);
+  assert.ok(result.expires > Date.now() + 3_500_000);
+  assert.equal(result.uid, "42");
+  assert.match(result.accountId, /^tf-[a-f0-9]{12}$/);
+  assert.ok(!result.accountId.includes(newestKey));
+  assert.equal(browser.state.stops, 1);
+  assert.equal(calls.length, 3);
+  assert.equal(calls[0].url, `${WEB_API}/auth/refresh`);
+  assert.deepEqual(calls[0].jsonBody, { refresh_token: FAKE_REFRESH });
+  assert.equal(calls[1].url, `${WEB_API}/keys?page=1&page_size=100`);
+  assert.equal(calls[1].init.method, "GET");
+  assert.equal(
+    calls[1].init.headers.authorization,
+    `Bearer ${ROTATED_ACCESS}`,
+  );
+  assert.equal(calls[2].url, `${DEFAULT_BASE}/models`);
+  assert.equal(calls[2].init.headers.authorization, `Bearer ${newestKey}`);
+});
+
+test("browser sign-in creates a Magpie API key when the account has none", async () => {
+  const createdKey = ["sk", "created", "tokenfuture", "9999"].join("-");
+  const calls = [];
+  const browser = fakeBrowser({ tokens: { refresh: FAKE_REFRESH, userId: "" } });
+  const plugin = createTokenFuturePlugin({
+    env: {},
+    launchBrowser: browser.launchBrowser,
+    fetchImpl: queuedFetch(
+      [
+        envelope(refreshPayload()),
+        envelope({ items: [{ key: "sk-inactive-0000", status: "inactive" }] }),
+        envelope({ key: createdKey, name: "Magpie", status: "active" }),
+        jsonResponse(200, { data: [{ id: "gpt-5" }] }),
+      ],
+      calls,
+    ),
+  });
+
+  const started = await plugin.auth.methods[1].authorize({}, {});
+  const result = await started.callback(undefined, {});
+  assert.equal(result.type, "success");
+  assert.equal(result.key, createdKey);
+  assert.equal(result.uid, undefined);
+  assert.equal(browser.state.stops, 1);
+  assert.equal(calls[2].url, `${WEB_API}/keys`);
+  assert.equal(calls[2].init.method, "POST");
+  assert.deepEqual(calls[2].jsonBody, { name: "Magpie" });
+  assert.equal(calls[3].init.headers.authorization, `Bearer ${createdKey}`);
+});
+
+test("browser sign-in skips an API key rejected by the model endpoint", async () => {
+  const rejectedKey = ["sk", "rejected", "tokenfuture", "1212"].join("-");
+  const usableKey = ["sk", "usable", "tokenfuture", "3434"].join("-");
+  const calls = [];
+  const browser = fakeBrowser();
+  const plugin = createTokenFuturePlugin({
+    env: {},
+    launchBrowser: browser.launchBrowser,
+    fetchImpl: queuedFetch(
+      [
+        envelope(refreshPayload()),
+        envelope({
+          items: [
+            {
+              key: usableKey,
+              status: "active",
+              created_at: "2026-12-18T00:00:00Z",
+            },
+            {
+              key: rejectedKey,
+              status: "active",
+              created_at: "2026-12-19T00:00:00Z",
+            },
+          ],
+        }),
+        jsonResponse(401, { message: "bad key" }),
+        jsonResponse(200, { data: [{ id: "gpt-5" }] }),
+      ],
+      calls,
+    ),
+  });
+
+  const started = await plugin.auth.methods[1].authorize({}, {});
+  const result = await started.callback(undefined, {});
+  assert.equal(result.type, "success");
+  assert.equal(result.key, usableKey);
+  assert.equal(calls[2].init.headers.authorization, `Bearer ${rejectedKey}`);
+  assert.equal(calls[3].init.headers.authorization, `Bearer ${usableKey}`);
+  assert.equal(browser.state.stops, 1);
+});
+
+test("browser sign-in failures close the window and redact tokens", async () => {
+  const closedBrowser = fakeBrowser({
+    waitError: new Error("登录窗口已关闭，未完成登录"),
+  });
+  const closedPlugin = createTokenFuturePlugin({
+    env: {},
+    launchBrowser: closedBrowser.launchBrowser,
+  });
+  const closed = await closedPlugin.auth.methods[1].authorize({}, {});
+  const closedResult = await closed.callback(undefined, {});
+  assert.equal(closedResult.type, "failed");
+  assert.match(closedResult.error, /关闭/);
+  assert.equal(closedBrowser.state.stops, 1);
+
+  const echoedBrowser = fakeBrowser();
+  const echoedPlugin = createTokenFuturePlugin({
+    env: {},
+    launchBrowser: echoedBrowser.launchBrowser,
+    fetchImpl: queuedFetch([
+      jsonResponse(401, { message: `invalid ${FAKE_REFRESH}` }),
+    ]),
+  });
+  const echoed = await echoedPlugin.auth.methods[1].authorize({}, {});
+  const echoedResult = await echoed.callback(undefined, {});
+  assert.equal(echoedResult.type, "failed");
+  assert.ok(!echoedResult.error.includes(FAKE_REFRESH));
+  assert.equal(echoedBrowser.state.stops, 1);
+
+  const unavailable = createTokenFuturePlugin({
+    env: {},
+    launchBrowser: fakeBrowser({
+      launchError: new Error("未找到 Chrome / Edge / Chromium"),
+    }).launchBrowser,
+  });
+  const failed = await unavailable.auth.methods[1].authorize({}, {});
+  assert.equal(failed.type, "failed");
+  assert.match(failed.error, /Chrome/);
+});
+
+test("browser sign-in helpers pick browsers, users and ranked API keys", () => {
+  assert.equal(
+    findLoginBrowser({
+      env: { ProgramFiles: "C:\\PF", LOCALAPPDATA: "C:\\Local" },
+      platform: "win32",
+      homeDirectory: "C:\\Users\\tester",
+      fileExists: (file) => file.endsWith("msedge.exe"),
+    }),
+    "C:\\PF\\Microsoft\\Edge\\Application\\msedge.exe",
+  );
+  assert.equal(
+    findLoginBrowser({
+      env: { TOKENFUTURE_BROWSER: "D:\\browsers\\chrome.exe" },
+      platform: "win32",
+      homeDirectory: "C:\\Users\\tester",
+      fileExists: (file) => file === "D:\\browsers\\chrome.exe",
+    }),
+    "D:\\browsers\\chrome.exe",
+  );
+  assert.equal(parseLoginUser('{"id":42,"email":"x"}'), "42");
+  assert.equal(parseLoginUser("not json"), "");
+  assert.deepEqual(
+    rankApiKeys([
+      { key: "sk-inactive-key", status: "inactive" },
+      { key: "sk-masked…key", status: "active" },
+      { key: "sk-older-key", status: "active", last_used_at: "2026-12-17T00:00:00Z" },
+      { key: "sk-newer-key", status: "active", last_used_at: "2026-12-18T00:00:00Z" },
+      { key: "sk-fresh-key", status: "active", created_at: "2026-12-19T00:00:00Z" },
+    ]),
+    ["sk-newer-key", "sk-older-key", "sk-fresh-key"],
+  );
+});
+
+test("auth.same matches accounts by uid even when keys differ", () => {
+  const plugin = createTokenFuturePlugin({ env: {} });
+  assert.equal(plugin.auth.same({ key: "one", uid: "42" }, { key: "two", uid: "42" }), true);
+  assert.equal(plugin.auth.same({ key: "one", uid: "42" }, { key: "two", uid: "43" }), false);
+  assert.equal(plugin.auth.same({ key: "same" }, { key: "same", uid: "42" }), true);
 });
 
 test("auth.refresh rotates credentials and marks only explicit refusals as expired", async () => {

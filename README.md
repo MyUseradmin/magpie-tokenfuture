@@ -5,7 +5,7 @@ Magpie 的 TokenFuture 供应商插件（OpenAI Chat Completions 兼容）。
 ## 能做什么
 
 - 用 API Key 接入对话：动态读取 `GET {baseUrl}/models`，失败时回退内置模型；流式输出和工具调用由 Magpie 的 `@ai-sdk/openai-compatible` 通道处理。
-- 可选接入 TokenFuture 网页登录态，由 Magpie 自动刷新并执行每日签到。
+- 浏览器弹窗登录：在独立登录窗口登录 TokenFuture，自动导入可用 API Key 与网页会话，由 Magpie 自动刷新并执行每日签到。
 - `401/403` 直接暴露为登录失效，不伪装成模型回退；签到遇到验证码不会绕过。
 
 ## 安装
@@ -14,31 +14,35 @@ Magpie 的 TokenFuture 供应商插件（OpenAI Chat Completions 兼容）。
 magpie plugin add D:\Codex\magpie-tokenfuture
 ```
 
-基础对话只填 API Key 即可。需要自动签到时，使用下面的网页会话登录方式。
+基础对话只填 API Key 即可。需要自动签到时，使用下面的浏览器登录方式。
 
 ## 自动签到
 
-TokenFuture 的签到接口只接受网页登录态，不接受 API Key。插件提供单独的“TokenFuture 网页会话（自动签到）”登录方式，同时保存：
+TokenFuture 的签到接口只接受网页登录态，不接受 API Key。推荐直接使用浏览器登录：
 
-- API Key：继续用于 `/v1` 对话和模型目录。
-- 网页 `refresh_token`：只用于刷新网页会话和签到，不会作为对话凭据发送。
+1. 在 Magpie → Providers → TokenFuture 选择「TokenFuture 网页登录（自动签到）」。
+2. 插件会打开一个独立的 Chrome / Edge 登录窗口；在窗口里登录 `https://tokenfuture.si`（邮箱密码、验证码或第三方登录都可以）。
+3. 登录完成后窗口会自动关闭。插件会刷新网页会话，并从账户读取一个可用的 API Key（优先最近使用过的可用 Key；没有则自动创建一个名为 `Magpie` 的 API Key），随后完成账号添加。
+4. 在 Settings → Usage → Plugins → TokenFuture 打开 **Daily check-in** 开关，再按一次 **Check in now** 验证。
 
-### 获取网页 `refresh_token`
+登录窗口使用临时独立浏览器配置（Windows 下创建在 `D:\Codex\.tmp`），不会读取或影响日常浏览器里的 TokenFuture 登录态；登录成功或取消后窗口会自动关闭、临时配置自动清理。
 
-TokenFuture 刷新令牌会轮换。添加账号时插件会先验证 API Key，再立即刷新一次以验证网页令牌；旧 `refresh_token` 会随之轮换并失效。请务必使用**无痕窗口或独立浏览器配置**登录，避免和日常浏览器共用同一个会话；否则原浏览器会话之后可能无法刷新。
+### 手动方式（备用）
+
+没有 Chrome / Edge / Chromium，或者弹窗登录不可用时，可以选择「TokenFuture 网页会话（手动粘贴 refresh_token）」：
 
 1. 在无痕窗口登录 `https://tokenfuture.si`。
 2. 打开浏览器开发者工具 → Application（应用）→ Local Storage → `https://tokenfuture.si`。
 3. 复制 `refresh_token` 的值。
-4. 回到 Magpie → Providers → TokenFuture，新增或重新登录账号，选择“TokenFuture 网页会话（自动签到）”，分别填写 API Key 和 `refresh_token`。
-5. 打开 Settings → Usage → Plugins → TokenFuture 的 **Daily check-in**，再按一次 **Check in now** 验证。
+4. 在 Magpie 中选择「TokenFuture 网页会话（手动粘贴 refresh_token）」，填写 API Key 和 `refresh_token`。
 
-不要把 `refresh_token` 粘贴到聊天窗口、Issue 或日志中。每日签到开关由 Magpie 提供，默认关闭。
+`refresh_token` 会轮换，不要把它粘贴到聊天窗口、Issue 或日志中；手动方式请使用无痕窗口或独立浏览器配置，避免和日常浏览器共用同一个会话。
 
 ## 登录方式差异
 
-- **TokenFuture API Key**：只用于对话和模型列表；点击签到时插件会提示补充网页会话，不会伪造签到时或失败。
-- **TokenFuture 网页会话（自动签到）**：同时保存 API Key 与网页会话，支持自动刷新、手动“Check in now”和 Magpie 每日自动签到。
+- **TokenFuture API Key**：只用于对话和模型列表；点击签到时插件会提示补充网页会话，不会伪造签到成功或失败。
+- **TokenFuture 网页登录（自动签到）**：打开独立登录窗口，自动导入 API Key 与网页会话，支持自动刷新、手动“Check in now”和 Magpie 每日自动签到。
+- **TokenFuture 网页会话（手动粘贴 refresh_token）**：同一能力的备用入口，适合无法启动浏览器的环境。
 
 插件会自动保存刷新后的 `access_token` 与轮换后的 `refresh_token`。登录被撤销或刷新令牌过期时，Magpie 会将会话标为失效，需要在插件中重新登录。网页会话固定请求 `https://tokenfuture.si/api/v1`，不会跟随自定义 `baseUrl` 发往第三方中继。
 
