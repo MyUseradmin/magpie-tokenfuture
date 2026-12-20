@@ -249,6 +249,21 @@ function attachFailure(error, body) {
   return error;
 }
 
+function failureDetail(payload) {
+  const tag = safeTag(payload);
+  const raw =
+    typeof payload?.message === "string"
+      ? payload.message
+      : typeof payload?.error?.message === "string"
+        ? payload.error.message
+        : "";
+  const why = cleanMessage(raw, "");
+  const parts = [];
+  if (tag) parts.push(tag);
+  if (why && why.toLowerCase() !== tag.toLowerCase()) parts.push(why);
+  return parts.join("，");
+}
+
 async function webRequest({
   path,
   method,
@@ -284,10 +299,10 @@ async function webRequest({
 
   const payload = await readJson(response);
   if (!response.ok) {
-    const tag = safeTag(payload);
+    const detail = failureDetail(payload);
     const error = new Error(
       redact(
-        `TokenFuture ${operation}失败（HTTP ${response.status}${tag ? `，${tag}` : ""}）`,
+        `TokenFuture ${operation}失败（HTTP ${response.status}${detail ? `，${detail}` : ""}）`,
         secrets,
       ),
     );
@@ -301,10 +316,10 @@ async function webRequest({
     Object.prototype.hasOwnProperty.call(payload, "code")
   ) {
     if (payload.code === 0 || payload.code === "0") return payload.data;
-    const tag = safeTag(payload);
+    const detail = failureDetail(payload);
     const error = new Error(
       redact(
-        `TokenFuture ${operation}失败${tag ? `（${tag}）` : ""}`,
+        `TokenFuture ${operation}失败${detail ? `（${detail}）` : ""}`,
         secrets,
       ),
     );
@@ -559,7 +574,7 @@ function parseLoginUser(raw) {
 
 async function openLoginCdp(
   webSocketUrl,
-  { timeoutMs = 5_000, WebSocketImpl = globalThis.WebSocket } = {},
+  { timeoutMs = 5_000, WebSocketImpl = globalThis.WebSocket, onEvent } = {},
 ) {
   if (typeof WebSocketImpl !== "function") {
     throw new Error("当前运行时缺少 WebSocket，无法连接登录窗口");
@@ -591,6 +606,12 @@ async function openLoginCdp(
     try {
       message = JSON.parse(String(event.data));
     } catch {
+      return;
+    }
+    if (message?.method) {
+      try {
+        onEvent?.(message.method, message.params ?? {});
+      } catch {}
       return;
     }
     const entry = message?.id ? pending.get(message.id) : null;
@@ -661,19 +682,52 @@ async function cdpPageTarget(port) {
   );
 }
 
+const LOGIN_READER_HTML = Buffer.from(
+  '<!doctype html><html><head><meta charset="utf-8"></head><body></body></html>',
+).toString("base64");
+
 async function readProfileLoginTokens(webSocketUrl) {
-  const cdp = await openLoginCdp(webSocketUrl);
+  let cdp = null;
+  cdp = await openLoginCdp(webSocketUrl, {
+    onEvent: (method, params) => {
+      if (method !== "Fetch.requestPaused" || !params?.requestId) return;
+      void cdp
+        ?.send(
+          "Fetch.fulfillRequest",
+          {
+            requestId: params.requestId,
+            responseCode: 200,
+            responseHeaders: [
+              { name: "Content-Type", value: "text/html; charset=utf-8" },
+              { name: "Cache-Control", value: "no-store" },
+            ],
+            body: LOGIN_READER_HTML,
+          },
+          { callTimeoutMs: 3_000 },
+        )
+        .catch(() => {});
+    },
+  });
   try {
-    await cdp.send("Network.enable", {}, { callTimeoutMs: 3_000 }).catch(() => {});
-    // 屏蔽站点自身脚本后再加载同源页面：只拿到 origin 读取 localStorage，
-    // 避免页面脚本在后台刷新令牌导致刚读到的 refresh_token 失效。
-    await cdp
-      .send(
-        "Network.setBlockedURLs",
-        { urls: ["*/assets/*"] },
-        { callTimeoutMs: 3_000 },
-      )
-      .catch(() => {});
+    // 直接在本地返回一个同源空白页：不依赖网络、也不会执行站点脚本
+    // 去刷新令牌，只用来读取 localStorage 里已保存的登录态。
+    let intercepted = false;
+    try {
+      await cdp.send("Fetch.enable", {
+        patterns: [{ urlPattern: "*", requestStage: "Request" }],
+      });
+      intercepted = true;
+    } catch {}
+    if (!intercepted) {
+      await cdp.send("Network.enable", {}, { callTimeoutMs: 3_000 }).catch(() => {});
+      await cdp
+        .send(
+          "Network.setBlockedURLs",
+          { urls: ["*/assets/*"] },
+          { callTimeoutMs: 3_000 },
+        )
+        .catch(() => {});
+    }
     await cdp.send("Page.enable", {}, { callTimeoutMs: 3_000 }).catch(() => {});
     await cdp
       .send("Page.navigate", { url: LOGIN_URL }, { callTimeoutMs: 6_000 })
@@ -1013,8 +1067,11 @@ async function launchLoginBrowser({
 
 function rankApiKeys(items) {
   return (Array.isArray(items) ? items : [])
-    .filter((item) => item && typeof item.key === "string")
-    .map((item) => ({ ...item, key: item.key.trim() }))
+    .map((item) => ({
+      ...item,
+      key: String(item?.key ?? item?.api_key ?? "").trim(),
+    }))
+    .filter((item) => item.key)
     .filter((item) => item.key.length >= 8 && !/[*…]/.test(item.key))
     .filter(
       (item) =>
@@ -1033,17 +1090,6 @@ function rankApiKeys(items) {
     .map((item) => item.key);
 }
 
-async function apiKeyWorks({ base, key, fetchImpl, signal }) {
-  if (signal?.aborted) throw new Error("登录已取消");
-  try {
-    await validateApiKey({ base, key, fetchImpl, signal });
-  } catch {
-    return false;
-  }
-  if (signal?.aborted) throw new Error("登录已取消");
-  return true;
-}
-
 async function callWithWebSession(session, call, { fetchImpl, signal }) {
   try {
     return { value: await call(session), session };
@@ -1057,7 +1103,20 @@ async function callWithWebSession(session, call, { fetchImpl, signal }) {
   }
 }
 
-async function acquireApiKey({ session, base, fetchImpl, signal }) {
+async function callUserKeys(call, paths, method, body) {
+  let lastError = null;
+  for (const path of paths) {
+    try {
+      return { value: await call(path, method, body), path };
+    } catch (error) {
+      lastError = error;
+      if (error?.status !== 404) throw error;
+    }
+  }
+  throw lastError ?? new Error("TokenFuture 没有可用的 API Key 接口");
+}
+
+async function acquireApiKey({ session, fetchImpl, signal }) {
   let current = session;
   const call = (path, method, body) =>
     callWithWebSession(
@@ -1081,28 +1140,42 @@ async function acquireApiKey({ session, base, fetchImpl, signal }) {
       return result.value;
     });
 
-  const listed = await call("/keys?page=1&page_size=100", "GET");
-  const items = Array.isArray(listed?.items)
-    ? listed.items
-    : Array.isArray(listed)
-      ? listed
-      : [];
-  for (const key of rankApiKeys(items)) {
-    if (await apiKeyWorks({ base, key, fetchImpl, signal })) {
-      return { key, session: current };
-    }
-  }
+  const listed = await callUserKeys(
+    call,
+    ["/keys?page=1&page_size=100", "/api-keys?page=1&page_size=100"],
+    "GET",
+  );
+  const items = Array.isArray(listed.value)
+    ? listed.value
+    : Array.isArray(listed.value?.items)
+      ? listed.value.items
+      : Array.isArray(listed.value?.list)
+        ? listed.value.list
+        : Array.isArray(listed.value?.keys)
+          ? listed.value.keys
+          : Array.isArray(listed.value?.data)
+            ? listed.value.data
+            : [];
+  const existing = rankApiKeys(items)[0];
+  if (existing) return { key: existing, session: current };
 
-  const created = await call("/keys", "POST", { name: "Magpie" });
-  const createdKey = cleanToken(created?.key);
+  const [primary, fallback] = listed.path.startsWith("/api-keys")
+    ? ["/api-keys", "/keys"]
+    : ["/keys", "/api-keys"];
+  const created = await callUserKeys(
+    call,
+    [primary, fallback],
+    "POST",
+    { name: "Magpie" },
+  );
+  const createdKey = cleanToken(
+    typeof created.value?.key === "string"
+      ? created.value.key
+      : created.value?.api_key,
+  );
   if (!createdKey || /[*…]/.test(createdKey)) {
     throw new Error(
       "登录成功，但账户里没有可用的 API Key，自动创建也没有返回 API Key；请在 TokenFuture 网站创建一个 API Key 后再添加",
-    );
-  }
-  if (!(await apiKeyWorks({ base, key: createdKey, fetchImpl, signal }))) {
-    throw new Error(
-      "登录成功并创建了 API Key，但 TokenFuture 模型接口拒绝了它；请到 TokenFuture 网站检查 API Key",
     );
   }
   return { key: createdKey, session: current };
@@ -1449,7 +1522,6 @@ export function createTokenFuturePlugin(options = {}, context = {}) {
                   });
                   acquired = await acquireApiKey({
                     session,
-                    base: resolveBase(options, undefined, env),
                     fetchImpl,
                     signal: callbackSignal,
                   });

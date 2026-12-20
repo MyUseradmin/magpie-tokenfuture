@@ -470,7 +470,6 @@ test("browser sign-in imports the newest active API key and web session", async 
             },
           ],
         }),
-        jsonResponse(200, { data: [{ id: "gpt-5" }] }),
       ],
       calls,
     ),
@@ -495,7 +494,7 @@ test("browser sign-in imports the newest active API key and web session", async 
   assert.match(result.accountId, /^tf-[a-f0-9]{12}$/);
   assert.ok(!result.accountId.includes(newestKey));
   assert.equal(browser.state.stops, 1);
-  assert.equal(calls.length, 3);
+  assert.equal(calls.length, 2);
   assert.equal(calls[0].url, `${WEB_API}/auth/refresh`);
   assert.deepEqual(calls[0].jsonBody, { refresh_token: FAKE_REFRESH });
   assert.equal(calls[1].url, `${WEB_API}/keys?page=1&page_size=100`);
@@ -504,8 +503,6 @@ test("browser sign-in imports the newest active API key and web session", async 
     calls[1].init.headers.authorization,
     `Bearer ${ROTATED_ACCESS}`,
   );
-  assert.equal(calls[2].url, `${DEFAULT_BASE}/models`);
-  assert.equal(calls[2].init.headers.authorization, `Bearer ${newestKey}`);
 });
 
 test("browser sign-in creates a Magpie API key when the account has none", async () => {
@@ -520,7 +517,6 @@ test("browser sign-in creates a Magpie API key when the account has none", async
         envelope(refreshPayload()),
         envelope({ items: [{ key: "sk-inactive-0000", status: "inactive" }] }),
         envelope({ key: createdKey, name: "Magpie", status: "active" }),
-        jsonResponse(200, { data: [{ id: "gpt-5" }] }),
       ],
       calls,
     ),
@@ -532,15 +528,14 @@ test("browser sign-in creates a Magpie API key when the account has none", async
   assert.equal(result.key, createdKey);
   assert.equal(result.uid, undefined);
   assert.equal(browser.state.stops, 1);
+  assert.equal(calls.length, 3);
   assert.equal(calls[2].url, `${WEB_API}/keys`);
   assert.equal(calls[2].init.method, "POST");
   assert.deepEqual(calls[2].jsonBody, { name: "Magpie" });
-  assert.equal(calls[3].init.headers.authorization, `Bearer ${createdKey}`);
 });
 
-test("browser sign-in skips an API key rejected by the model endpoint", async () => {
-  const rejectedKey = ["sk", "rejected", "tokenfuture", "1212"].join("-");
-  const usableKey = ["sk", "usable", "tokenfuture", "3434"].join("-");
+test("browser sign-in falls back to /api-keys when /keys is missing", async () => {
+  const activeKey = ["sk", "fallback", "tokenfuture", "3434"].join("-");
   const calls = [];
   const browser = fakeBrowser();
   const plugin = createTokenFuturePlugin({
@@ -549,22 +544,8 @@ test("browser sign-in skips an API key rejected by the model endpoint", async ()
     fetchImpl: queuedFetch(
       [
         envelope(refreshPayload()),
-        envelope({
-          items: [
-            {
-              key: usableKey,
-              status: "active",
-              created_at: "2026-12-18T00:00:00Z",
-            },
-            {
-              key: rejectedKey,
-              status: "active",
-              created_at: "2026-12-19T00:00:00Z",
-            },
-          ],
-        }),
-        jsonResponse(401, { message: "bad key" }),
-        jsonResponse(200, { data: [{ id: "gpt-5" }] }),
+        jsonResponse(404, { message: "not found" }),
+        envelope({ items: [{ key: activeKey, status: "active" }] }),
       ],
       calls,
     ),
@@ -573,9 +554,28 @@ test("browser sign-in skips an API key rejected by the model endpoint", async ()
   const started = await plugin.auth.methods[1].authorize({}, {});
   const result = await started.callback(undefined, {});
   assert.equal(result.type, "success");
-  assert.equal(result.key, usableKey);
-  assert.equal(calls[2].init.headers.authorization, `Bearer ${rejectedKey}`);
-  assert.equal(calls[3].init.headers.authorization, `Bearer ${usableKey}`);
+  assert.equal(result.key, activeKey);
+  assert.equal(calls.length, 3);
+  assert.equal(calls[1].url, `${WEB_API}/keys?page=1&page_size=100`);
+  assert.equal(calls[2].url, `${WEB_API}/api-keys?page=1&page_size=100`);
+  assert.equal(browser.state.stops, 1);
+});
+
+test("browser sign-in surfaces the server message when reading keys fails", async () => {
+  const browser = fakeBrowser();
+  const plugin = createTokenFuturePlugin({
+    env: {},
+    launchBrowser: browser.launchBrowser,
+    fetchImpl: queuedFetch([
+      envelope(refreshPayload()),
+      jsonResponse(403, { code: "FORBIDDEN", message: "insufficient balance" }),
+    ]),
+  });
+  const started = await plugin.auth.methods[1].authorize({}, {});
+  const result = await started.callback(undefined, {});
+  assert.equal(result.type, "failed");
+  assert.match(result.error, /HTTP 403/);
+  assert.match(result.error, /insufficient balance/);
   assert.equal(browser.state.stops, 1);
 });
 
