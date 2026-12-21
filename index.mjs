@@ -1782,18 +1782,41 @@ export function createTokenFuturePlugin(options = {}, context = {}) {
     browserPath: String(options.xPromoBrowser || "").trim() || undefined,
     proxy: String(options.xPromoProxy ?? "").trim() || undefined,
     proxyProgram: String(options.xPromoProxyProgram || "").trim() || undefined,
+    launchLogin: options.xPromoLaunchLogin,
   });
   const xPromoCardActions = (auth) => {
     const uid = auth?.uid == null ? "" : String(auth.uid);
     if (!uid) return [];
     const selected = xPromoSelectedAccountId(xPromoPaths) === uid;
+    const selectAction = {
+      id: "x-promo-select",
+      label: selected ? "已选为 X 评论账号" : "设为 X 评论账号",
+      labels: {
+        zh: selected ? "已选为 X 评论账号" : "设为 X 评论账号",
+        en: selected ? "Selected for X promo" : "Use for X promo",
+      },
+    };
+    if (!selected) return [selectAction];
     return [
+      selectAction,
       {
-        id: "x-promo-select",
-        label: selected ? "已选为 X 评论账号" : "设为 X 评论账号",
-        labels: {
-          zh: selected ? "已选为 X 评论账号" : "设为 X 评论账号",
-          en: selected ? "Selected for X promo" : "Use for X promo",
+        id: "x-promo-login",
+        label: "登录 X 账号",
+        labels: { zh: "登录 X 账号", en: "Sign in to X" },
+      },
+      {
+        id: "x-promo-check",
+        label: "检查 X 活动",
+        labels: { zh: "检查 X 活动", en: "Check X promo" },
+      },
+      {
+        id: "x-promo-run",
+        label: "立即参与 X 评论",
+        labels: { zh: "立即参与 X 评论", en: "Join X promo now" },
+        confirm: "将使用当前 TokenFuture 账号和专用 X 登录账号发表评论，确认执行？",
+        confirms: {
+          zh: "将使用当前 TokenFuture 账号和专用 X 登录账号发表评论，确认执行？",
+          en: "Post the selected TokenFuture username from the X account in the dedicated browser profile?",
         },
       },
     ];
@@ -2014,27 +2037,56 @@ export function createTokenFuturePlugin(options = {}, context = {}) {
         return actions.length ? { ...usage, actions } : usage;
       },
       async action(getAuth, _provider, { id } = {}) {
-        if (id !== "x-promo-select") {
+        if (!["x-promo-select", "x-promo-login", "x-promo-check", "x-promo-run"].includes(id)) {
           throw new Error(`TokenFuture 不支持的操作：${String(id ?? "")}`);
         }
         const auth = await getAuth().catch(() => undefined);
         const target = auth?.uid ?? auth?.accountId;
-        if (target == null || !String(target).trim()) {
+        if (id !== "x-promo-login" && (target == null || !String(target).trim())) {
           throw new Error("当前 TokenFuture 账号缺少可选择的身份信息");
         }
-        const selected = await xPromoTool.execute({
-          action: "select",
-          account: String(target),
-        });
-        const chosen = selected.accounts?.find((account) => account.selected);
-        const message = chosen
-          ? `已设为 X 评论账号：${chosen.label}`
-          : "已设为 X 评论账号";
+        let message;
+        let english;
+        if (id === "x-promo-select") {
+          const selected = await xPromoTool.execute({
+            action: "select",
+            account: String(target),
+          });
+          const chosen = selected.accounts?.find((account) => account.selected);
+          message = chosen ? `已设为 X 评论账号：${chosen.label}` : "已设为 X 评论账号";
+          english = "Selected this TokenFuture account for X promo.";
+        } else {
+          const selectedId = xPromoSelectedAccountId(xPromoPaths);
+          if (id !== "x-promo-login" && selectedId !== String(target)) {
+            throw new Error("请先点击当前账号的“设为 X 评论账号”");
+          }
+          if (id === "x-promo-login") {
+            await xPromoTool.execute({ action: "login_x" });
+            message = "已打开专用 Edge 登录 X，登录完成后关闭窗口";
+            english = "Opened the dedicated Edge window. Sign in to X and close it.";
+          } else {
+            const result = await xPromoTool.execute({
+              action: id === "x-promo-check" ? "check" : "run",
+            });
+            const outcomes = {
+              none: "没有找到 X 评论福利公告",
+              skipped: "该帖已处理过，无需重复评论",
+              "already-present": "帖子下已有该用户名的评论，跳过",
+              "would-comment": "今日有新活动，尚未评论",
+              commented: result.verified
+                ? "评论已发送，并在页面确认到用户名"
+                : "评论已发送，暂未在页面直接确认",
+              "sent-unconfirmed": "已点击回复，但输入框未清空，可能未发送成功",
+            };
+            message = outcomes[result.outcome] ?? "X 评论操作已完成";
+            english = `X promo ${id === "x-promo-check" ? "check" : "run"}: ${result.outcome}`;
+          }
+        }
         return {
           message,
           messages: {
             zh: message,
-            en: "Selected this TokenFuture account for X promo.",
+            en: english,
           },
         };
       },

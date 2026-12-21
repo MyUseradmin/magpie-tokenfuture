@@ -40,7 +40,13 @@ magpie tool magpie-tokenfuture_x_promo --action accounts
 magpie tool magpie-tokenfuture_x_promo --action select --account <账号id>
 ```
 
-也可以直接在 Magpie 的 TokenFuture 账号卡片上点击 **设为 X 评论账号**；选中后该账号按钮会显示 **已选为 X 评论账号**。这会持久保存同一个选择，无需再运行 `select`。
+也可以直接在 Magpie 的 TokenFuture 账号卡片上完成：
+
+1. 点击 **设为 X 评论账号**。
+2. 卡片刷新后会显示 **已选为 X 评论账号 / 登录 X 账号 / 检查 X 活动 / 立即参与 X 评论**。
+3. 点 **登录 X 账号** 登录专用 Edge；关闭窗口后点 **检查 X 活动**；确认无误再点 **立即参与 X 评论**。
+
+“立即参与 X 评论”会先弹出确认框。按钮动作与下面 CLI 使用的选择、登录、检查和执行是同一套状态，无需重复操作。
 
 2. 打开专用登录窗口，用自己的 X 账号登录：
 

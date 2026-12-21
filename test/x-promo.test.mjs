@@ -255,11 +255,13 @@ test("account cards expose a selectable X promo action that persists the choice"
         xPromoTmpDir: paths.tmpRoot,
         env: {},
         fetchImpl: fakeFetch(),
+        xPromoLaunchLogin: async () => ({ opened: true }),
       },
       {},
     );
     assert.equal(typeof plugin.auth.action, "function");
     const before = await plugin.auth.usage(async () => auth);
+    assert.deepEqual(before.actions.map((action) => action.id), ["x-promo-select"]);
     assert.equal(before.actions[0].id, "x-promo-select");
     assert.equal(before.actions[0].label, "设为 X 评论账号");
     const result = await plugin.auth.action(async () => auth, {}, {
@@ -269,6 +271,17 @@ test("account cards expose a selectable X promo action that persists the choice"
     const state = JSON.parse(readFileSync(paths.stateFile, "utf8"));
     assert.equal(state.selectedAccountId, "9781");
     const after = await plugin.auth.usage(async () => auth);
+    assert.deepEqual(after.actions.map((action) => action.id), [
+      "x-promo-select",
+      "x-promo-login",
+      "x-promo-check",
+      "x-promo-run",
+    ]);
     assert.equal(after.actions[0].label, "已选为 X 评论账号");
+    assert.match(after.actions[3].confirm, /发表评论/);
+    const login = await plugin.auth.action(async () => auth, {}, {
+      id: "x-promo-login",
+    });
+    assert.match(login.message, /Edge/);
   });
 });
