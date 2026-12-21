@@ -13,7 +13,7 @@ Magpie 的 TokenFuture 供应商插件（OpenAI Chat Completions 兼容）。
 ## 安装
 
 ```powershell
-magpie plugin add D:\Codex\magpie-tokenfuture
+magpie plugin add github:MyUseradmin/magpie-tokenfuture
 ```
 
 基础对话只填 API Key 即可。需要自动签到时，使用下面的浏览器登录方式。
