@@ -76,7 +76,11 @@ function renderStatus(status) {
   const summaryParts = [];
   summaryParts.push(selected ? `已选：${selected.label}` : "尚未选择参与账号");
   if (auto?.enabled === false) summaryParts.push("自动评论已关闭");
-  else if (auto?.scheduleAt) summaryParts.push(`每天 ${auto.scheduleAt} 自动检查`);
+  else if (auto?.scheduleAt) {
+    summaryParts.push(
+      `每天 ${auto.scheduleTimes?.join(" / ") || auto.scheduleAt} 自动检查`,
+    );
+  }
   summaryParts.push(status?.xProfileReady ? "X 登录配置已就绪" : "X 尚未登录");
   summary.textContent = summaryParts.join(" · ");
 

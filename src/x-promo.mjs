@@ -808,6 +808,7 @@ async function runPromoAction({ paths, settings, action, args }) {
       accountId,
       tweetId: promo.tweetId,
       tweetUrl: promo.tweetUrl,
+      promoCreatedAt: promo.createdAt,
       status: prior.status,
       at: prior.at,
     };
@@ -858,6 +859,7 @@ async function runPromoAction({ paths, settings, action, args }) {
         accountId,
         tweetId: promo.tweetId,
         tweetUrl: promo.tweetUrl,
+        promoCreatedAt: promo.createdAt,
       };
     }
     if (action === "check") {
@@ -867,6 +869,7 @@ async function runPromoAction({ paths, settings, action, args }) {
         accountId,
         tweetId: promo.tweetId,
         tweetUrl: promo.tweetUrl,
+        promoCreatedAt: promo.createdAt,
       };
     }
 
@@ -906,6 +909,7 @@ async function runPromoAction({ paths, settings, action, args }) {
       accountId,
       tweetId: promo.tweetId,
       tweetUrl: promo.tweetUrl,
+      promoCreatedAt: promo.createdAt,
     };
   } finally {
     try {
@@ -932,6 +936,34 @@ export function nextXPromoRunAt(scheduleAt = "15:30", now = new Date()) {
   return next;
 }
 
+function scheduleSlotsForDay(day, scheduleAt) {
+  const { hours, minutes } = parseScheduleAt(scheduleAt);
+  const base = new Date(day);
+  base.setHours(hours, minutes, 0, 0);
+  const slots = [base];
+  for (const offsetMinutes of [60, 120]) {
+    const slot = new Date(base.getTime() + offsetMinutes * 60_000);
+    if (
+      slot.getFullYear() === base.getFullYear() &&
+      slot.getMonth() === base.getMonth() &&
+      slot.getDate() === base.getDate()
+    ) {
+      slots.push(slot);
+    }
+  }
+  return slots;
+}
+
+function sameLocalDate(value, now) {
+  const parsed = new Date(value);
+  return (
+    Number.isFinite(parsed.getTime()) &&
+    parsed.getFullYear() === now.getFullYear() &&
+    parsed.getMonth() === now.getMonth() &&
+    parsed.getDate() === now.getDate()
+  );
+}
+
 export function createXPromoAutomation(settings = {}) {
   const paths = settings.paths;
   if (!paths?.stateFile) throw new Error("X 评论自动执行缺少状态路径");
@@ -950,6 +982,10 @@ export function createXPromoAutomation(settings = {}) {
   const statusState = {
     enabled,
     scheduleAt,
+    scheduleTimes: scheduleSlotsForDay(new Date(2026, 0, 1), scheduleAt).map(
+      (slot) =>
+        `${String(slot.getHours()).padStart(2, "0")}:${String(slot.getMinutes()).padStart(2, "0")}`,
+    ),
     startedAt: null,
     nextRunAt: null,
     lastCheckAt: null,
@@ -960,23 +996,53 @@ export function createXPromoAutomation(settings = {}) {
   let timer = null;
   let stopped = true;
 
-  function scheduleNext({ catchUp = false } = {}) {
+  function scheduleTarget(target) {
     if (!enabled || stopped) return;
     const current = nowFn();
-    const target = catchUp
-      ? new Date(current.getTime() + initialDelayMs)
-      : nextXPromoRunAt(scheduleAt, current);
     statusState.nextRunAt = target.toISOString();
     const delay = Math.max(0, target.getTime() - current.getTime());
     const handle = setTimeoutImpl(() => {
       timer = null;
       void (async () => {
-        await runOnce();
-        if (!stopped) scheduleNext();
+        const result = await runOnce();
+        if (!stopped) scheduleAfterRun(result);
       })();
     }, delay);
     handle?.unref?.();
     timer = handle;
+  }
+
+  function shouldRetryToday(result) {
+    if (!result) return true;
+    if (result.outcome === "none") return true;
+    if (result.outcome === "skipped") {
+      return !sameLocalDate(result.promoCreatedAt, nowFn());
+    }
+    if (
+      result.outcome === "ignored" &&
+      ["no-account", "x-not-signed-in"].includes(result.reason)
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function scheduleAfterRun(result) {
+    const current = nowFn();
+    let target = null;
+    if (shouldRetryToday(result)) {
+      target =
+        scheduleSlotsForDay(current, scheduleAt).find(
+          (slot) => slot.getTime() > current.getTime(),
+        ) ?? null;
+    }
+    if (!target) {
+      const tomorrow = new Date(current);
+      tomorrow.setDate(tomorrow.getDate() + 1);
+      tomorrow.setHours(0, 0, 0, 0);
+      target = scheduleSlotsForDay(tomorrow, scheduleAt)[0];
+    }
+    scheduleTarget(target);
   }
 
   async function runOnce() {
@@ -1033,10 +1099,12 @@ export function createXPromoAutomation(settings = {}) {
       stopped = false;
       const current = nowFn();
       statusState.startedAt = current.toISOString();
-      const today = new Date(current);
-      const { hours, minutes } = parseScheduleAt(scheduleAt);
-      today.setHours(hours, minutes, 0, 0);
-      scheduleNext({ catchUp: current.getTime() >= today.getTime() });
+      const firstToday = scheduleSlotsForDay(current, scheduleAt)[0];
+      const target =
+        current.getTime() < firstToday.getTime()
+          ? firstToday
+          : new Date(current.getTime() + initialDelayMs);
+      scheduleTarget(target);
       return automation;
     },
     stop() {

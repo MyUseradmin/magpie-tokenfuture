@@ -353,6 +353,100 @@ test("background automation uses one daily timer instead of interval polling", a
   });
 });
 
+test("no activity at 15:30 retries at 16:30 and 17:30, then waits for tomorrow", async () => {
+  await withTempDir(async (directory) => {
+    const paths = fixture(directory);
+    mkdirSync(paths.dataRoot, { recursive: true });
+    mkdirSync(paths.profileDir, { recursive: true });
+    writeFileSync(
+      paths.stateFile,
+      JSON.stringify({ selectedAccountId: "9781", tweets: {} }),
+    );
+    let current = new Date(2026, 11, 21, 15, 29, 0);
+    let callback = null;
+    const delays = [];
+    let calls = 0;
+    const automation = createXPromoAutomation({
+      paths,
+      tool: {
+        execute: async () => {
+          calls += 1;
+          return { outcome: "none" };
+        },
+      },
+      scheduleAt: "15:30",
+      now: () => new Date(current),
+      setTimeoutImpl: (run, delay) => {
+        delays.push(delay);
+        callback = run;
+        return { unref() {} };
+      },
+      clearTimeoutImpl: () => {},
+    });
+    automation.start();
+    assert.equal(delays[0], 60 * 1000);
+    current = new Date(2026, 11, 21, 15, 30, 0);
+    callback();
+    await new Promise((done) => setTimeout(done, 20));
+    assert.equal(calls, 1);
+    assert.equal(delays[1], 60 * 60 * 1000);
+    current = new Date(2026, 11, 21, 16, 30, 0);
+    callback();
+    await new Promise((done) => setTimeout(done, 20));
+    assert.equal(calls, 2);
+    assert.equal(delays[2], 60 * 60 * 1000);
+    current = new Date(2026, 11, 21, 17, 30, 0);
+    callback();
+    await new Promise((done) => setTimeout(done, 20));
+    assert.equal(calls, 3);
+    assert.equal(delays[3], 22 * 60 * 60 * 1000);
+    automation.stop();
+  });
+});
+
+test("today's already-handled promo stops retries, but an old handled promo allows them", async () => {
+  for (const [createdAt, expectedDelay] of [
+    ["2026-12-21T14:00:00+08:00", 24 * 60 * 60 * 1000],
+    ["2026-12-20T14:00:00+08:00", 60 * 60 * 1000],
+  ]) {
+    await withTempDir(async (directory) => {
+      const paths = fixture(directory);
+      mkdirSync(paths.dataRoot, { recursive: true });
+      mkdirSync(paths.profileDir, { recursive: true });
+      writeFileSync(
+        paths.stateFile,
+        JSON.stringify({ selectedAccountId: "9781", tweets: {} }),
+      );
+      let current = new Date(2026, 11, 21, 15, 29, 0);
+      const delays = [];
+      let callback = null;
+      const automation = createXPromoAutomation({
+        paths,
+        tool: {
+          execute: async () => ({
+            outcome: "skipped",
+            promoCreatedAt: createdAt,
+          }),
+        },
+        scheduleAt: "15:30",
+        now: () => new Date(current),
+        setTimeoutImpl: (run, delay) => {
+          delays.push(delay);
+          callback = run;
+          return { unref() {} };
+        },
+        clearTimeoutImpl: () => {},
+      });
+      automation.start();
+      current = new Date(2026, 11, 21, 15, 30, 0);
+      callback();
+      await new Promise((done) => setTimeout(done, 20));
+      assert.equal(delays[1], expectedDelay);
+      automation.stop();
+    });
+  }
+});
+
 test("provider panel service exposes status and gated actions on localhost", async () => {
   const calls = [];
   const server = await startXPromoPanelServer({
