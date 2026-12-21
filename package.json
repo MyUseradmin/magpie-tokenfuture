@@ -63,7 +63,7 @@
       "xPromoPanelPort": 3477
     },
     "summary": {
-      "zh": "填入 API Key 即可对话；网页登录会自动导入账号、显示余额并每日签到；供应商编辑器内置 X 评论福利面板，选定 TokenFuture 账号并登录专用 Edge 后，会在 15:30、16:30、17:30 检查新活动并自动评论；已处理或已评论当天不再补查。",
+      "zh": "填入 API Key 即可对话；网页登录会自动导入账号、选择或创建可用 API Key、显示余额并每日签到；供应商编辑器内置 X 评论福利面板，选定 TokenFuture 账号并登录专用 Edge 后，会在 15:30、16:30、17:30 检查新活动并自动评论；已处理或已评论当天不再补查。",
       "en": "Paste an API key for chat, or use browser sign-in to import accounts, show balances and run daily check-in. Includes a provider-panel X promo tool that checks at 15:30, 16:30 and 17:30 and comments automatically when a new campaign appears."
     }
   }

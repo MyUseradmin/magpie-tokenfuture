@@ -5,7 +5,7 @@ Magpie 的 TokenFuture 供应商插件（OpenAI Chat Completions 兼容）。
 ## 能做什么
 
 - 用 API Key 接入对话：动态读取 `GET {baseUrl}/models`，失败时回退内置模型；流式输出和工具调用由 Magpie 的 `@ai-sdk/openai-compatible` 通道处理。
-- 浏览器弹窗登录：在独立登录窗口登录 TokenFuture，自动导入可用 API Key 与网页会话，由 Magpie 自动刷新并执行每日签到。
+- 浏览器弹窗登录：在独立登录窗口登录 TokenFuture，自动导入网页会话，并自动选择或创建可用 API Key。
 - 余额展示：优先用 API Key 读取 `GET {baseUrl}/usage` 的 `balance`；没有 API Key 或该接口不可用时，用网页会话读取 `GET /api/v1/auth/me` 的余额，在资源看板显示为「账户余额 $x.xx」。
 - X 评论福利工具：列出已登录的 TokenFuture 账号，由用户显式选择参与账号；使用 Magpie 配置目录下的专用 Edge/Chromium 配置登录一次 X，然后检查或评论最新活动并避免重复。
 - `401/403` 直接暴露为登录失效，不伪装成模型回退；签到遇到验证码不会绕过。
@@ -16,7 +16,16 @@ Magpie 的 TokenFuture 供应商插件（OpenAI Chat Completions 兼容）。
 magpie plugin add github:MyUseradmin/magpie-tokenfuture
 ```
 
-基础对话只填 API Key 即可。需要自动签到时，使用下面的浏览器登录方式。
+可以通过 API Key 使用基础对话；也可以直接使用浏览器登录，插件会自动导入网页会话并选择或创建 API Key，无需手动填写。
+
+## API Key 自动创建
+
+使用「TokenFuture 网页登录（自动签到）」时，插件会自动准备模型调用所需的 API Key，不需要手动填写：
+
+- 已有可用分组的 Key：自动复用；
+- 只有未分组 Key：自动分配到可用分组，优先公益分组；
+- 没有任何 Key：自动创建一个名为 `Magpie` 的 Key 并绑定分组；
+- 没有可用分组：直接报错，不创建 0 模型的占位账号。
 
 ## 自动签到
 
@@ -99,7 +108,7 @@ magpie tool magpie-tokenfuture_x_promo --action run     # 需要时发送评论
 ## 登录方式差异
 
 - **TokenFuture API Key**：只用于对话和模型列表；点击签到时插件会提示补充网页会话，不会伪造签到成功或失败。
-- **TokenFuture 网页登录（自动签到）**：打开独立登录窗口，自动导入 API Key 与网页会话，支持自动刷新、手动“Check in now”和 Magpie 每日自动签到。
+- **TokenFuture 网页登录（自动签到）**：打开独立登录窗口，自动导入网页会话并选择或创建 API Key，支持自动刷新、手动“Check in now”和 Magpie 每日自动签到。
 - **TokenFuture 网页会话（手动粘贴 refresh_token）**：同一能力的备用入口，适合无法启动浏览器的环境。
 
 插件会自动保存刷新后的 `access_token` 与轮换后的 `refresh_token`。登录被撤销或刷新令牌过期时，Magpie 会将会话标为失效，需要在插件中重新登录。网页会话固定请求 `https://tokenfuture.si/api/v1`，不会跟随自定义 `baseUrl` 发往第三方中继。
