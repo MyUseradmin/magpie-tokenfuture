@@ -130,6 +130,19 @@ test("config registers provider and is idempotent", async () => {
   assert.equal(Object.keys(provider.models).length, FALLBACK_IDS.length);
 });
 
+test("plugin registers the x-promo tool with account actions", async () => {
+  const plugin = await TokenFuturePlugin({}, { env: {} });
+  assert.equal(typeof plugin.tool?.x_promo?.execute, "function");
+  assert.deepEqual(plugin.tool.x_promo.args.properties.action.enum, [
+    "accounts",
+    "select",
+    "status",
+    "login_x",
+    "check",
+    "run",
+  ]);
+});
+
 test("config preserves an existing provider api", async () => {
   const plugin = createTokenFuturePlugin({ env: {} });
   const config = {

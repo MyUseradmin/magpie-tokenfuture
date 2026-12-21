@@ -1,0 +1,224 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import {
+  X_PROMO_ACTIONS,
+  createXPromoTool,
+  findXBrowser,
+  loadTokenFutureAccounts,
+  resolveXPromoPaths,
+  summarizeAccounts,
+  usernameDigest,
+} from "../src/x-promo.mjs";
+
+function withTempDir(fn) {
+  const directory = mkdtempSync(join(tmpdir(), "tokenfuture-x-promo-test-"));
+  return Promise.resolve()
+    .then(() => fn(directory))
+    .finally(() => rmSync(directory, { recursive: true, force: true }));
+}
+
+function fixture(directory) {
+  const paths = resolveXPromoPaths({
+    magpieDir: join(directory, "magpie"),
+    dataDir: join(directory, "data"),
+    tmpDir: join(directory, "tmp"),
+  });
+  mkdirSync(paths.configRoot, { recursive: true });
+  mkdirSync(paths.dataRoot, { recursive: true });
+  writeFileSync(
+    paths.authFile,
+    JSON.stringify({
+      tokenfuture: {
+        type: "oauth",
+        access: "token-main",
+        refresh: "refresh-main",
+        uid: 9781,
+        accountId: "tf-aaaa1111",
+      },
+      "tokenfuture#second": {
+        type: "oauth",
+        access: "token-second",
+        refresh: "refresh-second",
+        uid: 10075,
+        accountId: "tf-bbbb2222",
+      },
+      other: {
+        type: "oauth",
+        access: "other-token",
+        uid: 1,
+      },
+    }),
+  );
+  return paths;
+}
+
+function fakeFetch() {
+  return async (url, options = {}) => {
+    const auth = String(options.headers?.authorization || "");
+    if (String(url).endsWith("/auth/me")) {
+      const second = auth.includes("token-second");
+      return new Response(
+        JSON.stringify({
+          code: 0,
+          data: {
+            id: second ? 10075 : 9781,
+            username: second ? "user-private-second" : "user-private-main",
+            balance: second ? 3.25 : 24.5,
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (String(url).endsWith("/announcements")) {
+      return new Response(
+        JSON.stringify({
+          code: 0,
+          data: [
+            {
+              title: "评论区留下平台用户名领取免费额度",
+              content: "https://x.com/example/status/123456789",
+              created_at: "2026-12-21T14:00:00+08:00",
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    throw new Error(`unexpected fetch: ${url}`);
+  };
+}
+
+test("tokenfuture auth records are filtered without exposing other providers", () => {
+  const accounts = loadTokenFutureAccounts({
+    tokenfuture: { type: "oauth", access: "one", uid: 1 },
+    "tokenfuture#b": { type: "api", access: "two", uid: 2 },
+    other: { type: "oauth", access: "three", uid: 3 },
+  });
+  assert.equal(accounts.length, 1);
+  assert.equal(accounts[0].uid, 1);
+});
+
+test("x-promo paths stay inside the supplied Magpie and data directories", () => {
+  const paths = resolveXPromoPaths({
+    magpieDir: "D:\\friend\\.config\\magpie",
+    dataDir: "D:\\friend\\.config\\magpie\\plugin-data\\tokenfuture-x-promo",
+    tmpDir: "D:\\friend\\.tmp",
+  });
+  assert.equal(paths.authFile, "D:\\friend\\.config\\magpie\\plugin-auth.json");
+  assert.equal(paths.stateFile, "D:\\friend\\.config\\magpie\\plugin-data\\tokenfuture-x-promo\\x-promo.json");
+  assert.equal(paths.profileDir, "D:\\friend\\.config\\magpie\\plugin-data\\tokenfuture-x-promo\\x-profile");
+  assert.equal(paths.tmpRoot, "D:\\friend\\.tmp");
+});
+
+test("account summaries recommend the highest balance without exposing full usernames", () => {
+  const summary = summarizeAccounts(
+    [
+      { uid: 1, accountId: "tf-aaaa1111", username: "user-private-one", balance: 2 },
+      { uid: 2, accountId: "tf-bbbb2222", username: "user-private-two", balance: 25 },
+    ],
+    "1",
+  );
+  const text = JSON.stringify(summary);
+  assert.equal(summary.accounts[0].recommended, true);
+  assert.equal(summary.accounts[0].id, "2");
+  assert.equal(summary.selected, "1");
+  assert.equal(text.includes("user-private"), false);
+});
+
+test("Windows X browser discovery prefers Microsoft Edge", () => {
+  const found = findXBrowser({
+    env: {
+      ProgramFiles: "C:\\PF",
+      "ProgramFiles(x86)": "C:\\PF86",
+      LOCALAPPDATA: "C:\\Local",
+    },
+    platform: "win32",
+    homeDirectory: "C:\\Users\\friend",
+    fileExists: () => true,
+  });
+  assert.match(found, /msedge\.exe$/i);
+});
+
+test("x-promo tool requires explicit account selection and persists it", async () => {
+  await withTempDir(async (directory) => {
+    const paths = fixture(directory);
+    const tool = createXPromoTool({
+      paths,
+      fetchImpl: fakeFetch(),
+      platform: "win32",
+      env: {},
+      homeDirectory: directory,
+      launchLogin: async () => ({ opened: true }),
+    });
+    assert.deepEqual(tool.args.properties.action.enum, X_PROMO_ACTIONS);
+    const accounts = await tool.execute({ action: "accounts" });
+    assert.equal(accounts.selected, null);
+    assert.equal(accounts.accounts[0].id, "9781");
+    const selected = await tool.execute({ action: "select", account: "10075" });
+    assert.equal(selected.selected, "10075");
+    const state = JSON.parse(readFileSync(paths.stateFile, "utf8"));
+    assert.equal(state.selectedAccountId, "10075");
+  });
+});
+
+test("check skips an activity already handled by the selected TokenFuture account", async () => {
+  await withTempDir(async (directory) => {
+    const paths = fixture(directory);
+    mkdirSync(paths.dataRoot, { recursive: true });
+    writeFileSync(
+      paths.stateFile,
+      JSON.stringify({
+        selectedAccountId: "9781",
+        tweets: {
+          123456789: {
+            9781: {
+              usernameHash: usernameDigest("user-private-main"),
+              status: "already-present",
+              at: "2026-12-21T06:00:00.000Z",
+              url: "https://x.com/example/status/123456789",
+            },
+          },
+        },
+      }),
+    );
+    const tool = createXPromoTool({
+      paths,
+      fetchImpl: fakeFetch(),
+      platform: "win32",
+      env: {},
+      homeDirectory: directory,
+      launchLogin: async () => ({ opened: true }),
+    });
+    const result = await tool.execute({ action: "check" });
+    assert.equal(result.outcome, "skipped");
+    assert.equal(result.accountId, "9781");
+    assert.equal(result.tweetId, "123456789");
+  });
+});
+
+test("login_x launches with the persistent dedicated profile", async () => {
+  await withTempDir(async (directory) => {
+    const paths = fixture(directory);
+    let launched = null;
+    const tool = createXPromoTool({
+      paths,
+      fetchImpl: fakeFetch(),
+      platform: "win32",
+      env: {},
+      homeDirectory: directory,
+      browserPath: "C:\\Edge\\msedge.exe",
+      launchLogin: async (args) => {
+        launched = args;
+        return { opened: true };
+      },
+    });
+    const result = await tool.execute({ action: "login_x" });
+    assert.equal(result.opened, true);
+    assert.equal(launched.browserPath, "C:\\Edge\\msedge.exe");
+    assert.equal(launched.profileDir, paths.profileDir);
+  });
+});

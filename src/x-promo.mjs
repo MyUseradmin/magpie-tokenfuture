@@ -1,0 +1,999 @@
+import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import net from "node:net";
+import { homedir as getHomeDir, platform as getPlatform, tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+
+const TOKENFUTURE_API = "https://tokenfuture.si/api/v1";
+const DEFAULT_PROXY_URL = "http://127.0.0.1:7890";
+const X_HOME_URL = "https://x.com/home";
+const HANDLED_STATUSES = new Set(["commented", "already-present", "sent-unconfirmed"]);
+
+export const X_PROMO_ACTIONS = Object.freeze([
+  "accounts",
+  "select",
+  "status",
+  "login_x",
+  "check",
+  "run",
+]);
+
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+
+export function resolveXPromoPaths({
+  magpieDir,
+  dataDir,
+  tmpDir,
+  env = {},
+  homeDirectory = getHomeDir(),
+} = {}) {
+  const configRoot = resolve(
+    magpieDir || env.MAGPIE_CONFIG_DIR || join(homeDirectory, ".config", "magpie"),
+  );
+  const dataRoot = resolve(
+    dataDir ||
+      env.X_PROMO_DATA_DIR ||
+      join(configRoot, "plugin-data", "tokenfuture-x-promo"),
+  );
+  const tmpRoot = resolve(tmpDir || env.X_PROMO_TMP || tmpdir());
+  return {
+    configRoot,
+    authFile: join(configRoot, "plugin-auth.json"),
+    dataRoot,
+    stateFile: join(dataRoot, "x-promo.json"),
+    profileDir: join(dataRoot, "x-profile"),
+    tmpRoot,
+  };
+}
+
+export function usernameDigest(username) {
+  return createHash("sha256").update(String(username)).digest("hex").slice(0, 24);
+}
+
+export function loadTokenFutureAccounts(source) {
+  let auth;
+  try {
+    auth = typeof source === "string" ? JSON.parse(readFileSync(source, "utf8")) : source;
+  } catch {
+    return [];
+  }
+  if (!auth || typeof auth !== "object" || Array.isArray(auth)) return [];
+  return Object.entries(auth)
+    .filter(
+      ([key, value]) =>
+        key.startsWith("tokenfuture") &&
+        value &&
+        value.type === "oauth" &&
+        typeof value.access === "string" &&
+        value.access.trim(),
+    )
+    .map(([key, value]) => ({
+      key,
+      access: value.access,
+      refresh: value.refresh,
+      uid: value.uid,
+      accountId: value.accountId,
+    }));
+}
+
+async function fetchTokenFutureIdentity(account, fetchImpl) {
+  const response = await fetchImpl(`${TOKENFUTURE_API}/auth/me`, {
+    headers: { authorization: `Bearer ${account.access}`, accept: "application/json" },
+    signal: AbortSignal.timeout(20000),
+  });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  const body = await response.json();
+  const data = body?.data ?? body;
+  const username = String(data?.username ?? data?.identity?.username ?? "").trim();
+  if (!username) throw new Error("账号未返回平台用户名");
+  const balance = Number(data?.balance ?? data?.gifted_available ?? 0);
+  return {
+    ...account,
+    uid: data?.id ?? account.uid,
+    username,
+    balance: Number.isFinite(balance) ? balance : 0,
+  };
+}
+
+async function discoverTokenFutureAccounts(paths, fetchImpl) {
+  const stored = loadTokenFutureAccounts(paths.authFile);
+  if (!stored.length) throw new Error("未找到 TokenFuture 登录态，请先在 Magpie 登录 TokenFuture");
+  const results = await Promise.allSettled(
+    stored.map((account) => fetchTokenFutureIdentity(account, fetchImpl)),
+  );
+  const usable = results.filter((item) => item.status === "fulfilled").map((item) => item.value);
+  if (!usable.length) {
+    throw new Error("TokenFuture 登录态已失效，请在 Magpie 中重新登录 TokenFuture");
+  }
+  return usable;
+}
+
+function accountTail(account) {
+  const raw = String(account.accountId ?? account.uid ?? "").replace(/[^a-z0-9]/gi, "");
+  return raw.slice(-4) || "----";
+}
+
+export function summarizeAccounts(accounts, selectedId) {
+  const ranked = [...accounts].sort(
+    (left, right) => Number(right.balance || 0) - Number(left.balance || 0),
+  );
+  const topBalance = ranked.length ? Number(ranked[0].balance || 0) : null;
+  const selected = ranked.some((account) => String(account.uid) === String(selectedId))
+    ? String(selectedId)
+    : null;
+  return {
+    selected,
+    accounts: ranked.map((account) => ({
+      id: String(account.uid),
+      balance: Number(account.balance || 0),
+      label: `余额 $${Number(account.balance || 0).toFixed(2)} · 尾号 ${accountTail(account)}`,
+      recommended: Number(account.balance || 0) === topBalance,
+      selected: String(account.uid) === String(selected),
+    })),
+  };
+}
+
+export function findXBrowser({
+  override,
+  env = process.env,
+  platform = getPlatform(),
+  homeDirectory = getHomeDir(),
+  fileExists = existsSync,
+} = {}) {
+  const preferred = String(
+    override || env.X_PROMO_BROWSER || env.TOKENFUTURE_X_BROWSER || "",
+  ).trim();
+  if (preferred) return fileExists(preferred) ? preferred : "";
+  if (platform === "win32") {
+    const roots = [
+      env["ProgramFiles(x86)"],
+      env.ProgramFiles,
+      env.LOCALAPPDATA,
+      join(homeDirectory, "AppData", "Local"),
+    ].filter(Boolean);
+    const browsers = [
+      ["Microsoft", "Edge", "Application", "msedge.exe"],
+      ["Google", "Chrome", "Application", "chrome.exe"],
+      ["BraveSoftware", "Brave-Browser", "Application", "brave.exe"],
+      ["Chromium", "Application", "chrome.exe"],
+    ];
+    for (const browser of browsers) {
+      for (const root of roots) {
+        const candidate = join(String(root), ...browser);
+        if (fileExists(candidate)) return candidate;
+      }
+    }
+    return "";
+  }
+  if (platform === "darwin") {
+    for (const candidate of [
+      "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+      "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    ]) {
+      if (fileExists(candidate)) return candidate;
+    }
+    return "";
+  }
+  for (const name of [
+    "microsoft-edge",
+    "microsoft-edge-stable",
+    "google-chrome",
+    "google-chrome-stable",
+    "chromium",
+    "chromium-browser",
+    "brave-browser",
+  ]) {
+    try {
+      const found = execFileSync("which", [name], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      }).trim();
+      if (found) return found;
+    } catch {}
+  }
+  return "";
+}
+
+function emptyState() {
+  return { version: 1, selectedAccountId: null, tweets: {} };
+}
+
+function readXPromoState(paths) {
+  try {
+    const parsed = JSON.parse(readFileSync(paths.stateFile, "utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return emptyState();
+    return {
+      version: 1,
+      selectedAccountId:
+        parsed.selectedAccountId == null ? null : String(parsed.selectedAccountId),
+      tweets:
+        parsed.tweets && typeof parsed.tweets === "object" && !Array.isArray(parsed.tweets)
+          ? parsed.tweets
+          : {},
+    };
+  } catch {
+    return emptyState();
+  }
+}
+
+function writeXPromoState(paths, state) {
+  mkdirSync(paths.dataRoot, { recursive: true });
+  writeFileSync(paths.stateFile, `${JSON.stringify(state, null, 2)}\n`, "utf8");
+}
+
+function findLatestXPromo(announcements) {
+  const candidates = [];
+  for (const item of announcements) {
+    const text = `${item?.title ?? ""}\n${item?.content ?? ""}`;
+    const match = text.match(
+      /https?:\/\/(?:x|twitter)\.com\/[A-Za-z0-9_]+\/status\/(\d+)/i,
+    );
+    if (!match || !/评论|用户名|福利|额度/.test(text)) continue;
+    candidates.push({
+      tweetId: match[1],
+      tweetUrl: match[0],
+      title: item.title ?? "",
+      createdAt: item.created_at ?? "",
+    });
+  }
+  candidates.sort((left, right) => (Date.parse(right.createdAt) || 0) - (Date.parse(left.createdAt) || 0));
+  return candidates[0] ?? null;
+}
+
+async function fetchAnnouncements(access, fetchImpl) {
+  let lastError = "";
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const response = await fetchImpl(`${TOKENFUTURE_API}/announcements`, {
+        headers: { authorization: `Bearer ${access}`, accept: "application/json" },
+        signal: AbortSignal.timeout(20000),
+      });
+      if (response.ok) {
+        const body = await response.json();
+        const data = body?.data ?? body;
+        return Array.isArray(data) ? data : [];
+      }
+      lastError = `HTTP ${response.status}`;
+    } catch (error) {
+      lastError = error?.message || String(error);
+    }
+  }
+  throw new Error(`读取 TokenFuture 公告失败（${lastError}）`);
+}
+
+function normalizeProxy(raw) {
+  if (raw == null) return null;
+  const text = String(raw).trim();
+  if (!text || /^(?:off|none|direct)$/i.test(text)) return null;
+  const value = /^[a-z][a-z0-9+.-]*:\/\//i.test(text) ? text : `http://${text}`;
+  try {
+    const url = new URL(value);
+    if (!/^(?:https?|socks5h?):$/i.test(url.protocol)) throw new Error("unsupported");
+  } catch {
+    throw new Error(`代理地址无效：${text}`);
+  }
+  return value.replace(/\/+$/, "");
+}
+
+function portOpen(host, port, timeoutMs = 800) {
+  return new Promise((done) => {
+    const socket = net.connect({ host, port });
+    const finish = (value) => {
+      socket.destroy();
+      done(value);
+    };
+    socket.setTimeout(timeoutMs, () => finish(false));
+    socket.once("connect", () => finish(true));
+    socket.once("error", () => finish(false));
+  });
+}
+
+function stopProcessTree(pid, platform) {
+  if (!pid) return;
+  try {
+    if (platform === "win32") {
+      execFileSync("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore" });
+    } else {
+      process.kill(pid, "SIGTERM");
+    }
+  } catch {}
+}
+
+async function ensureProxy(settings) {
+  if (settings.proxy !== undefined) {
+    return { proxy: normalizeProxy(settings.proxy), startedPid: 0 };
+  }
+  if (await portOpen("127.0.0.1", 7890)) {
+    return { proxy: DEFAULT_PROXY_URL, startedPid: 0 };
+  }
+  if (!settings.proxyProgram || !existsSync(settings.proxyProgram)) {
+    return { proxy: null, startedPid: 0 };
+  }
+  const child = spawn(settings.proxyProgram, [], {
+    detached: true,
+    stdio: "ignore",
+    windowsHide: settings.platform === "win32",
+  });
+  child.unref();
+  for (let attempt = 0; attempt < 80; attempt++) {
+    if (await portOpen("127.0.0.1", 7890)) {
+      return { proxy: DEFAULT_PROXY_URL, startedPid: child.pid };
+    }
+    await sleep(500);
+  }
+  stopProcessTree(child.pid, settings.platform);
+  throw new Error("代理客户端启动后端口 7890 仍未就绪");
+}
+
+async function detectOpenProxy(raw) {
+  if (raw !== undefined) return normalizeProxy(raw);
+  return (await portOpen("127.0.0.1", 7890)) ? DEFAULT_PROXY_URL : null;
+}
+
+async function checkXReachable(proxy, platform) {
+  const curl = platform === "win32" ? "curl.exe" : "curl";
+  const output = platform === "win32" ? "NUL" : "/dev/null";
+  const args = ["-s", "-o", output, "-w", "%{http_code}", "--max-time", "30"];
+  if (proxy) args.push("-x", proxy);
+  args.push("https://x.com/");
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      const code = execFileSync(curl, args, { encoding: "utf8" }).trim();
+      if (/^[23]\d\d$/.test(code)) return true;
+    } catch {}
+    await sleep(1500);
+  }
+  return false;
+}
+
+function copyProfileForAutomation(paths) {
+  if (!existsSync(paths.profileDir)) {
+    throw new Error("还没有 X 登录配置，请先运行 action=login_x 登录 X");
+  }
+  const sourceProfile = join(paths.profileDir, "Default");
+  const files = [
+    join(paths.profileDir, "Local State"),
+    join(sourceProfile, "Preferences"),
+    join(sourceProfile, "Secure Preferences"),
+    join(sourceProfile, "Network", "Cookies"),
+    join(sourceProfile, "Network", "Cookies-journal"),
+  ];
+  if (!existsSync(join(sourceProfile, "Network", "Cookies"))) {
+    throw new Error("专用 Edge 配置里没有 X 登录 Cookie，请先运行 action=login_x");
+  }
+  mkdirSync(paths.tmpRoot, { recursive: true });
+  const target = mkdtempSync(join(paths.tmpRoot, "tokenfuture-x-promo-"));
+  for (const source of files) {
+    if (!existsSync(source)) continue;
+    const relative = source.slice(paths.profileDir.length).replace(/^[\\/]+/, "");
+    const destination = join(target, relative);
+    mkdirSync(join(destination, ".."), { recursive: true });
+    cpSync(source, destination);
+  }
+  return target;
+}
+
+async function launchXLogin({
+  browserPath,
+  profileDir,
+  proxy,
+  platform,
+}) {
+  if (!browserPath) {
+    throw new Error("未找到 Microsoft Edge 或其他 Chromium 浏览器");
+  }
+  if (!existsSync(browserPath)) {
+    throw new Error(`浏览器不存在：${browserPath}`);
+  }
+  mkdirSync(profileDir, { recursive: true });
+  const args = [
+    `--user-data-dir=${profileDir}`,
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--new-window",
+  ];
+  if (proxy) args.push(`--proxy-server=${proxy}`);
+  args.push(X_HOME_URL);
+  const child = spawn(browserPath, args, {
+    detached: true,
+    stdio: "ignore",
+    windowsHide: false,
+  });
+  child.unref();
+  return { opened: true, browserPath, profileDir, platform };
+}
+
+async function launchAutomationBrowser(url, profile, settings, proxy) {
+  if (!settings.browserPath) {
+    throw new Error("未找到 Microsoft Edge 或其他 Chromium 浏览器");
+  }
+  if (!existsSync(settings.browserPath)) {
+    throw new Error(`浏览器不存在：${settings.browserPath}`);
+  }
+  const args = [
+    `--user-data-dir=${profile}`,
+    "--headless=new",
+    "--disable-gpu",
+    "--remote-debugging-port=0",
+    "--remote-allow-origins=*",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-extensions",
+    "--disable-sync",
+    "--disable-background-networking",
+    "--window-size=1280,900",
+    "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36",
+  ];
+  if (proxy) args.push(`--proxy-server=${proxy}`);
+  args.push(url);
+  const child = spawn(settings.browserPath, args, {
+    detached: true,
+    stdio: "ignore",
+    windowsHide: settings.platform === "win32",
+  });
+  child.unref();
+  const portFile = join(profile, "DevToolsActivePort");
+  let port = 0;
+  for (let attempt = 0; attempt < 200 && !port; attempt++) {
+    if (existsSync(portFile)) {
+      try {
+        const value = Number(readFileSync(portFile, "utf8").split(/\r?\n/)[0]);
+        if (Number.isInteger(value) && value > 0) port = value;
+      } catch {}
+    }
+    if (!port) await sleep(150);
+  }
+  if (!port) throw new Error("浏览器调试端口未就绪");
+  return { child, port, profile };
+}
+
+async function openCdp(wsUrl, { timeoutMs = 8000 } = {}) {
+  const socket = new WebSocket(wsUrl);
+  await new Promise((done, fail) => {
+    const timer = setTimeout(() => fail(new Error("CDP 连接超时")), timeoutMs);
+    socket.addEventListener(
+      "open",
+      () => {
+        clearTimeout(timer);
+        done();
+      },
+      { once: true },
+    );
+    socket.addEventListener(
+      "error",
+      () => {
+        clearTimeout(timer);
+        fail(new Error("CDP 连接失败"));
+      },
+      { once: true },
+    );
+  });
+  let nextId = 0;
+  const pending = new Map();
+  socket.addEventListener("message", (event) => {
+    let message;
+    try {
+      message = JSON.parse(String(event.data));
+    } catch {
+      return;
+    }
+    const entry = pending.get(message?.id);
+    if (!entry) return;
+    pending.delete(message.id);
+    if (message.error) entry.reject(new Error(String(message.error.message || "CDP 错误")));
+    else entry.resolve(message.result);
+  });
+  socket.addEventListener("close", () => {
+    for (const entry of pending.values()) entry.reject(new Error("CDP 连接已关闭"));
+    pending.clear();
+  });
+  return {
+    send(method, params = {}, { callTimeoutMs = 8000 } = {}) {
+      return new Promise((done, fail) => {
+        const id = ++nextId;
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          fail(new Error(`CDP 超时：${method}`));
+        }, callTimeoutMs);
+        pending.set(id, {
+          resolve: (value) => {
+            clearTimeout(timer);
+            done(value);
+          },
+          reject: (error) => {
+            clearTimeout(timer);
+            fail(error);
+          },
+        });
+        try {
+          socket.send(JSON.stringify({ id, method, params }));
+        } catch (error) {
+          clearTimeout(timer);
+          pending.delete(id);
+          fail(error);
+        }
+      });
+    },
+    close() {
+      try {
+        socket.close();
+      } catch {}
+    },
+  };
+}
+
+async function findXPage(port) {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    try {
+      const list = await (
+        await fetch(`http://127.0.0.1:${port}/json/list`, {
+          signal: AbortSignal.timeout(3000),
+        })
+      ).json();
+      const pages = Array.isArray(list)
+        ? list.filter((page) => page?.type === "page" && page?.webSocketDebuggerUrl)
+        : [];
+      const target =
+        pages.find((page) => /x\.com|twitter\.com/i.test(String(page.url))) ?? pages[0];
+      if (target) return target;
+    } catch {}
+    await sleep(150);
+  }
+  return null;
+}
+
+async function evaluate(cdp, expression) {
+  const result = await cdp.send(
+    "Runtime.evaluate",
+    { expression, returnByValue: true, awaitPromise: true },
+    { callTimeoutMs: 10000 },
+  );
+  if (result?.exceptionDetails) {
+    throw new Error(result.exceptionDetails.text || "页面脚本执行失败");
+  }
+  return result?.result?.value;
+}
+
+async function waitForTweet(cdp, timeoutMs = 45000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    let state = null;
+    try {
+      state = JSON.parse(
+        await evaluate(
+          cdp,
+          `JSON.stringify({
+            href: location.href,
+            ready: document.readyState,
+            textLen: document.body ? document.body.innerText.length : 0,
+            hasTweet: Boolean(document.querySelector('article')),
+            hasReplyBox: Boolean(document.querySelector('textarea[aria-label="Post your reply"], textarea[placeholder="Post your reply"], [data-testid="tweetTextarea_0"]')),
+            hasLoginWall: Boolean(document.querySelector('input[name="text"], input[autocomplete="username"]')) || /\\/i\\/flow\\/login|\\/login/i.test(location.href),
+            hasNetworkError: /chrome-error:\\/\\/|ERR_[A-Z_]+|This site can.t be reached|无法访问此网站/.test(location.href + "\\n" + (document.body ? document.body.innerText : ""))
+          })`,
+        ),
+      );
+    } catch {}
+    if (state) {
+      if (state.hasNetworkError) throw new Error("X 页面加载失败，请检查代理或网络");
+      if (state.hasLoginWall && !state.hasTweet) {
+        throw new Error("X 尚未登录，请先运行 action=login_x 登录 X");
+      }
+      if (state.hasTweet && state.textLen > 200) return state;
+    }
+    await sleep(1000);
+  }
+  throw new Error("等待 X 帖子加载超时");
+}
+
+async function loadTweetPage(cdp, url) {
+  let lastError = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      if (attempt > 1) {
+        await cdp.send("Page.navigate", { url }, { callTimeoutMs: 10000 }).catch(() => {});
+        await sleep(1500);
+      }
+      return await waitForTweet(cdp, attempt === 1 ? 45000 : 35000);
+    } catch (error) {
+      lastError = error;
+      if (String(error?.message || "").includes("登录")) throw error;
+      await sleep(2000);
+    }
+  }
+  throw lastError ?? new Error("加载 X 活动帖失败");
+}
+
+async function hasComment(cdp, username) {
+  const raw = await evaluate(
+    cdp,
+    `JSON.stringify(document.body ? document.body.innerText.includes(${JSON.stringify(username)}) : false)`,
+  );
+  try {
+    return JSON.parse(raw) === true;
+  } catch {
+    return false;
+  }
+}
+
+async function fillReply(cdp, text) {
+  const focused = await evaluate(
+    cdp,
+    `(() => {
+      const box = document.querySelector('textarea[aria-label="Post your reply"], textarea[placeholder="Post your reply"]');
+      if (!box) return "none";
+      box.focus();
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set;
+      setter.call(box, "");
+      box.dispatchEvent(new Event("input", { bubbles: true }));
+      return "ok";
+    })()`,
+  );
+  if (focused === "none") throw new Error("未找到 X 回复输入框");
+  await cdp.send("Input.insertText", { text }, { callTimeoutMs: 5000 }).catch(() => {});
+  let inserted = false;
+  try {
+    inserted =
+      JSON.parse(
+        await evaluate(
+          cdp,
+          `JSON.stringify(document.querySelector('textarea[aria-label="Post your reply"], textarea[placeholder="Post your reply"]')?.value === ${JSON.stringify(text)})`,
+        ),
+      ) === true;
+  } catch {}
+  if (!inserted) {
+    await evaluate(
+      cdp,
+      `(() => {
+        const box = document.querySelector('textarea[aria-label="Post your reply"], textarea[placeholder="Post your reply"]');
+        if (!box) return false;
+        box.focus();
+        const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set;
+        setter.call(box, ${JSON.stringify(text)});
+        box.dispatchEvent(new Event("input", { bubbles: true }));
+        return true;
+      })()`,
+    );
+  }
+  await sleep(1500);
+}
+
+async function clickReply(cdp) {
+  const raw = await evaluate(
+    cdp,
+    `(() => {
+      const candidates = Array.from(document.querySelectorAll('[role="button"], button')).filter((element) => {
+        const label = element.getAttribute('aria-label') || '';
+        if (/Replies/i.test(label)) return false;
+        const text = (element.innerText || '').replace(/\\s+/g, ' ').trim();
+        return text === 'Reply' || text === '回复' || text === 'Post' || text === '发布';
+      });
+      const enabled = candidates.find((element) => element.getAttribute('aria-disabled') !== 'true' && !element.disabled);
+      if (enabled) {
+        enabled.click();
+        return JSON.stringify({ ok: true, via: 'click' });
+      }
+      const box = document.querySelector('textarea[aria-label="Post your reply"], textarea[placeholder="Post your reply"]');
+      if (box) {
+        box.focus();
+        box.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', ctrlKey: true, bubbles: true, cancelable: true }));
+        return JSON.stringify({ ok: true, via: 'ctrl-enter' });
+      }
+      return JSON.stringify({ ok: false, count: candidates.length });
+    })()`,
+  );
+  const result = JSON.parse(raw || "{}");
+  if (!result.ok) throw new Error("未找到可点击的 Reply 按钮");
+  await sleep(3000);
+  return result;
+}
+
+async function replyBoxCleared(cdp) {
+  try {
+    const raw = await evaluate(
+      cdp,
+      `JSON.stringify((() => {
+        const box = document.querySelector('textarea[aria-label="Post your reply"], textarea[placeholder="Post your reply"]');
+        return box ? box.value : null;
+      })())`,
+    );
+    const value = JSON.parse(raw);
+    return value === "" || value === null;
+  } catch {
+    return false;
+  }
+}
+
+async function cleanupAutomationBrowser(session, platform) {
+  if (!session) return;
+  stopProcessTree(session.child.pid, platform);
+  await sleep(400);
+  try {
+    rmSync(session.profile, { recursive: true, force: true });
+  } catch {}
+}
+
+async function runPromoAction({ paths, settings, action, args }) {
+  const state = readXPromoState(paths);
+  const accounts = await discoverTokenFutureAccounts(paths, settings.fetchImpl);
+  const selectedId = state.selectedAccountId;
+  if (!selectedId) {
+    throw new Error("请先运行 action=accounts，再用 action=select 选择参与评论的 TokenFuture 账号");
+  }
+  const account = accounts.find((item) => String(item.uid) === selectedId);
+  if (!account) {
+    throw new Error("已选中的 TokenFuture 账号已退出登录，请重新选择");
+  }
+  const announcements = await fetchAnnouncements(account.access, settings.fetchImpl);
+  const promo = findLatestXPromo(announcements);
+  if (!promo) return { action, outcome: "none", message: "没有找到 X 评论送额度活动公告" };
+  const digest = usernameDigest(account.username);
+  const accountId = String(account.uid);
+  const prior = state.tweets?.[promo.tweetId]?.[accountId];
+  if (
+    !args.force &&
+    prior &&
+    prior.usernameHash === digest &&
+    HANDLED_STATUSES.has(prior.status)
+  ) {
+    return {
+      action,
+      outcome: "skipped",
+      accountId,
+      tweetId: promo.tweetId,
+      tweetUrl: promo.tweetUrl,
+      status: prior.status,
+      at: prior.at,
+    };
+  }
+
+  const browserPath =
+    settings.browserPath ||
+    findXBrowser({
+      env: settings.env,
+      platform: settings.platform,
+      homeDirectory: settings.homeDirectory,
+    });
+  let proxyInfo = { proxy: null, startedPid: 0 };
+  let browserSession = null;
+  let cdp = null;
+  try {
+    proxyInfo = await ensureProxy(settings);
+    if (proxyInfo.proxy && !(await checkXReachable(proxyInfo.proxy, settings.platform))) {
+      throw new Error("无法通过当前代理访问 x.com，请检查代理配置");
+    }
+    const profile = copyProfileForAutomation(paths);
+    browserSession = await launchAutomationBrowser(
+      promo.tweetUrl,
+      profile,
+      { ...settings, browserPath },
+      proxyInfo.proxy,
+    );
+    const target = await findXPage(browserSession.port);
+    if (!target) throw new Error("未找到 X 页面");
+    cdp = await openCdp(target.webSocketDebuggerUrl);
+    await cdp.send("Page.enable", {}, { callTimeoutMs: 5000 }).catch(() => {});
+    await loadTweetPage(cdp, promo.tweetUrl);
+
+    if (await hasComment(cdp, account.username)) {
+      if (action === "run") {
+        state.tweets[promo.tweetId] ??= {};
+        state.tweets[promo.tweetId][accountId] = {
+          usernameHash: digest,
+          status: "already-present",
+          at: new Date().toISOString(),
+          url: promo.tweetUrl,
+        };
+        writeXPromoState(paths, state);
+      }
+      return {
+        action,
+        outcome: "already-present",
+        accountId,
+        tweetId: promo.tweetId,
+        tweetUrl: promo.tweetUrl,
+      };
+    }
+    if (action === "check") {
+      return {
+        action,
+        outcome: "would-comment",
+        accountId,
+        tweetId: promo.tweetId,
+        tweetUrl: promo.tweetUrl,
+      };
+    }
+
+    await fillReply(cdp, account.username);
+    const click = await clickReply(cdp);
+    let cleared = false;
+    for (let attempt = 0; attempt < 12; attempt++) {
+      if (await replyBoxCleared(cdp)) {
+        cleared = true;
+        break;
+      }
+      await sleep(1000);
+    }
+    await sleep(1500);
+    let verified = false;
+    try {
+      await cdp.send("Page.reload", {}, { callTimeoutMs: 8000 });
+      await sleep(3000);
+      await waitForTweet(cdp, 30000);
+      verified = await hasComment(cdp, account.username);
+    } catch {}
+    const status = cleared ? "commented" : "sent-unconfirmed";
+    state.tweets[promo.tweetId] ??= {};
+    state.tweets[promo.tweetId][accountId] = {
+      usernameHash: digest,
+      status,
+      verified,
+      at: new Date().toISOString(),
+      url: promo.tweetUrl,
+    };
+    writeXPromoState(paths, state);
+    return {
+      action,
+      outcome: status,
+      verified,
+      via: click.via,
+      accountId,
+      tweetId: promo.tweetId,
+      tweetUrl: promo.tweetUrl,
+    };
+  } finally {
+    try {
+      cdp?.close();
+    } catch {}
+    await cleanupAutomationBrowser(browserSession, settings.platform);
+    stopProcessTree(proxyInfo.startedPid, settings.platform);
+  }
+}
+
+export function createXPromoTool(settings = {}) {
+  const env = settings.env ?? process.env;
+  const platform = settings.platform ?? getPlatform();
+  const homeDirectory = settings.homeDirectory ?? getHomeDir();
+  const paths =
+    settings.paths ??
+    resolveXPromoPaths({
+      magpieDir: settings.magpieDir,
+      dataDir: settings.dataDir,
+      tmpDir: settings.tmpDir,
+      env,
+      homeDirectory,
+    });
+  const resolvedSettings = {
+    paths,
+    env,
+    platform,
+    homeDirectory,
+    fetchImpl: settings.fetchImpl ?? fetch,
+    browserPath: settings.browserPath,
+    proxy: settings.proxy,
+    proxyProgram: settings.proxyProgram,
+  };
+  let busy = false;
+
+  async function execute(args = {}) {
+    const action = String(args.action || "");
+    if (!X_PROMO_ACTIONS.includes(action)) {
+      throw new Error(`未知 action：${action || "(空)"}`);
+    }
+    if (action === "accounts") {
+      const state = readXPromoState(paths);
+      const accounts = await discoverTokenFutureAccounts(paths, resolvedSettings.fetchImpl);
+      return summarizeAccounts(accounts, state.selectedAccountId);
+    }
+    if (action === "select") {
+      const target = String(args.account ?? "").trim();
+      if (!target) throw new Error("select 需要 account 参数");
+      const accounts = await discoverTokenFutureAccounts(paths, resolvedSettings.fetchImpl);
+      const match = accounts.find(
+        (account) =>
+          String(account.uid) === target || String(account.accountId ?? "") === target,
+      );
+      if (!match) throw new Error(`未找到 TokenFuture 账号：${target}`);
+      const state = readXPromoState(paths);
+      state.selectedAccountId = String(match.uid);
+      writeXPromoState(paths, state);
+      return summarizeAccounts(accounts, state.selectedAccountId);
+    }
+    if (action === "status") {
+      const state = readXPromoState(paths);
+      let accounts = null;
+      let error = null;
+      try {
+        accounts = summarizeAccounts(
+          await discoverTokenFutureAccounts(paths, resolvedSettings.fetchImpl),
+          state.selectedAccountId,
+        );
+      } catch (caught) {
+        error = caught?.message || String(caught);
+      }
+      const selectedId = state.selectedAccountId;
+      const last =
+        selectedId && state.tweets
+          ? Object.entries(state.tweets)
+              .map(([tweetId, byAccount]) => ({
+                tweetId,
+                ...(byAccount?.[selectedId] ?? {}),
+              }))
+              .filter((entry) => entry.status)
+              .slice(-10)
+          : [];
+      return {
+        selectedAccountId: selectedId,
+        accounts,
+        accountsError: error,
+        xProfileReady: existsSync(paths.profileDir),
+        browser:
+          settings.browserPath ||
+          findXBrowser({ env, platform, homeDirectory }),
+        last,
+      };
+    }
+    if (action === "login_x") {
+      const browserPath =
+        settings.browserPath || findXBrowser({ env, platform, homeDirectory });
+      const launchLogin = settings.launchLogin ?? launchXLogin;
+      const proxy = await detectOpenProxy(settings.proxy);
+      return launchLogin({
+        browserPath,
+        profileDir: paths.profileDir,
+        proxy,
+        platform,
+      });
+    }
+    if (busy) throw new Error("X 评论工具正在运行，请等待当前任务完成");
+    busy = true;
+    try {
+      return await runPromoAction({
+        paths,
+        settings: resolvedSettings,
+        action,
+        args,
+      });
+    } finally {
+      busy = false;
+    }
+  }
+
+  return {
+    description:
+      "TokenFuture X 评论福利工具。accounts 列出 TokenFuture 账号，select 选择参与评论的账号，login_x 打开专用 Edge 配置登录 X，status 查看状态，check 只检查，run 评论并避免重复。",
+    args: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: [...X_PROMO_ACTIONS] },
+        account: {
+          type: "string",
+          description: "action=select 时，accounts 返回的账号 id",
+        },
+        force: {
+          type: "boolean",
+          description: "忽略已处理记录重新检查",
+        },
+      },
+      required: ["action"],
+      additionalProperties: false,
+    },
+    execute,
+  };
+}
+
+export const _test = {
+  findLatestXPromo,
+  normalizeProxy,
+};

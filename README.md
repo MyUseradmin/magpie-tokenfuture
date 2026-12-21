@@ -7,6 +7,7 @@ Magpie 的 TokenFuture 供应商插件（OpenAI Chat Completions 兼容）。
 - 用 API Key 接入对话：动态读取 `GET {baseUrl}/models`，失败时回退内置模型；流式输出和工具调用由 Magpie 的 `@ai-sdk/openai-compatible` 通道处理。
 - 浏览器弹窗登录：在独立登录窗口登录 TokenFuture，自动导入可用 API Key 与网页会话，由 Magpie 自动刷新并执行每日签到。
 - 余额展示：优先用 API Key 读取 `GET {baseUrl}/usage` 的 `balance`；没有 API Key 或该接口不可用时，用网页会话读取 `GET /api/v1/auth/me` 的余额，在资源看板显示为「账户余额 $x.xx」。
+- X 评论福利工具：列出已登录的 TokenFuture 账号，由用户显式选择参与账号；使用 Magpie 配置目录下的专用 Edge/Chromium 配置登录一次 X，然后检查或评论最新活动并避免重复。
 - `401/403` 直接暴露为登录失效，不伪装成模型回退；签到遇到验证码不会绕过。
 
 ## 安装
@@ -26,7 +27,49 @@ TokenFuture 的签到接口只接受网页登录态，不接受 API Key。推荐
 3. 登录完成后窗口会自动关闭（没自动关时手动关闭即可）。插件随后以无头方式读取登录态并刷新网页会话，再按以下顺序准备可用于模型的 API Key：优先复用已分组且最近使用过的 Key；只有未分组的 Key 时自动把它分配到可用分组（优先公益分组）；没有任何 Key 时创建一个带分组的 `Magpie` Key。账户没有可用分组时会直接报错，不会添加一个 0 模型的占位账号。
 4. 在 Settings → Usage → Plugins → TokenFuture 打开 **Daily check-in** 开关，再按一次 **Check in now** 验证。
 
-登录窗口使用临时独立浏览器配置（Windows 下创建在 `D:\Codex\.tmp`），不会读取或影响日常浏览器里的 TokenFuture 登录态；登录成功或取消后窗口会自动关闭、临时配置自动清理。
+登录窗口使用临时独立浏览器配置（默认系统临时目录，可用 `xPromoTmpDir` 指定），不会读取或影响日常浏览器里的 TokenFuture 登录态；登录成功或取消后窗口会自动关闭、临时配置自动清理。
+
+## X 评论福利工具
+
+插件提供 Magpie 工具 `magpie-tokenfuture_x_promo`，朋友不需要单独复制 `x-promo` 脚本。
+
+1. 列出已登录的 TokenFuture 账号并选择参与评论的账号：
+
+```powershell
+magpie tool magpie-tokenfuture_x_promo --action accounts
+magpie tool magpie-tokenfuture_x_promo --action select --account <账号id>
+```
+
+2. 打开专用登录窗口，用自己的 X 账号登录：
+
+```powershell
+magpie tool magpie-tokenfuture_x_promo --action login_x
+```
+
+默认优先使用 **Microsoft Edge**，找不到时再尝试 Chrome / Brave / Chromium。登录配置保存在 Magpie 配置目录的 `plugin-data/tokenfuture-x-promo/x-profile`，不会读取朋友日常浏览器的 Cookie。登录完成后手动关闭窗口。
+
+3. 检查或执行评论：
+
+```powershell
+magpie tool magpie-tokenfuture_x_promo --action status
+magpie tool magpie-tokenfuture_x_promo --action check   # 只检查，不发送
+magpie tool magpie-tokenfuture_x_promo --action run     # 需要时发送评论
+```
+
+参与评论的是第 1 步选中的 **TokenFuture 账号的平台用户名**；X 发布身份是第 2 步登录到专用配置里的 X 账号。状态只保存用户名的不可逆摘要，不保存明文用户名。
+
+可在插件 Options 中配置：
+
+```json
+{
+  "xPromoBrowser": "",
+  "xPromoProxy": "",
+  "xPromoProxyProgram": "",
+  "xPromoTmpDir": ""
+}
+```
+
+`xPromoProxy` 留空时优先复用本机已开放的 `127.0.0.1:7890`，否则让浏览器使用系统网络设置；`xPromoProxyProgram` 用于运行评论时自动启动代理客户端。工具本身不创建后台定时器；每日自动执行可由 Magpie 自动化或系统计划任务调用 `--action run`。
 
 ### 手动方式（备用）
 
