@@ -13,6 +13,7 @@ import {
   loadTokenFutureAccounts,
   nextXPromoRunAt,
   resolveXPromoPaths,
+  startXPromoPanelServer,
   summarizeAccounts,
   usernameDigest,
 } from "../src/x-promo.mjs";
@@ -350,6 +351,59 @@ test("background automation uses one daily timer instead of interval polling", a
     assert.equal(new Date(automation.status().nextRunAt).getMinutes(), 30);
     automation.stop();
   });
+});
+
+test("provider panel service exposes status and gated actions on localhost", async () => {
+  const calls = [];
+  const server = await startXPromoPanelServer({
+    port: 0,
+    tool: {
+      execute: async (args) => {
+        calls.push(args);
+        if (args.action === "status") {
+          return {
+            selectedAccountId: "9781",
+            accounts: {
+              selected: "9781",
+              accounts: [{ id: "9781", balance: 24.5, label: "余额 $24.50", selected: true }],
+            },
+            auto: { enabled: true, scheduleAt: "15:30" },
+          };
+        }
+        return { selected: String(args.account || "") };
+      },
+    },
+  });
+  try {
+    const base = `http://127.0.0.1:${server.port}`;
+    const status = await fetch(`${base}/status`);
+    assert.equal(status.status, 200);
+    assert.equal((await status.json()).selectedAccountId, "9781");
+    const selected = await fetch(`${base}/action`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "null" },
+      body: JSON.stringify({ action: "select", account: "9781" }),
+    });
+    assert.equal(selected.status, 200);
+    assert.deepEqual(calls[1], { action: "select", account: "9781" });
+    const rejected = await fetch(`${base}/action`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "https://evil.example" },
+      body: JSON.stringify({ action: "run" }),
+    });
+    assert.equal(rejected.status, 403);
+  } finally {
+    await server.close();
+  }
+});
+
+test("plugin manifest embeds the panel in the provider editor", () => {
+  const manifest = JSON.parse(
+    readFileSync(new URL("../package.json", import.meta.url), "utf8"),
+  );
+  assert.equal(manifest.magpie.panels?.[0]?.slot, "provider");
+  assert.equal(manifest.magpie.panels?.[0]?.file, "panel/x-promo.html");
+  assert.equal(manifest.magpie.page?.service?.port, 3477);
 });
 
 test("account cards expose a selectable X promo action that persists the choice", async () => {

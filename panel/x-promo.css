@@ -1,0 +1,139 @@
+:root {
+  color-scheme: light dark;
+}
+
+body {
+  margin: 0;
+  padding: 16px 0 8px;
+  color: var(--magpie-fg, CanvasText);
+  font: 13px/1.45 var(--magpie-font, "Segoe UI", system-ui, sans-serif);
+}
+
+.promo {
+  display: grid;
+  gap: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--magpie-line, rgba(127, 127, 127, 0.25));
+}
+
+.promo[hidden],
+.confirm[hidden],
+.error[hidden] {
+  display: none;
+}
+
+.promo-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+h2 {
+  margin: 0 0 8px;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+p {
+  margin: 0;
+}
+
+.muted {
+  color: var(--magpie-muted, GrayText);
+  font-size: 12px;
+}
+
+.accounts {
+  display: grid;
+}
+
+.account {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  width: 100%;
+  padding: 8px 0;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--magpie-line, rgba(127, 127, 127, 0.2));
+  border-radius: 0;
+  color: inherit;
+  cursor: pointer;
+}
+
+.account:last-child {
+  border-bottom: 0;
+}
+
+.account.selected {
+  color: var(--magpie-accent, Highlight);
+}
+
+.account-state {
+  min-width: 48px;
+  text-align: right;
+  font-size: 12px;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+button {
+  min-height: 32px;
+  padding: 8px 16px;
+  color: inherit;
+  background: var(--magpie-pane, ButtonFace);
+  border: 1px solid var(--magpie-line, ButtonBorder);
+  border-radius: 6px;
+  font: inherit;
+  cursor: pointer;
+}
+
+button:hover:not(:disabled) {
+  border-color: var(--magpie-muted, ButtonBorder);
+}
+
+button:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+button.primary {
+  color: var(--magpie-accent, HighlightText);
+  background: var(--magpie-accent-soft, Highlight);
+  border-color: transparent;
+}
+
+button:focus-visible {
+  outline: 2px solid var(--magpie-accent, Highlight);
+  outline-offset: 1px;
+}
+
+.confirm {
+  display: grid;
+  gap: 8px;
+  padding: 8px 0 0;
+  border-top: 1px solid var(--magpie-line, rgba(127, 127, 127, 0.2));
+  font-size: 12px;
+}
+
+.status {
+  min-height: 16px;
+}
+
+.error {
+  color: var(--magpie-danger, var(--magpie-fg, CanvasText));
+  font-size: 12px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    scroll-behavior: auto;
+  }
+}

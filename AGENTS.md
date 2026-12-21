@@ -18,5 +18,6 @@ Magpie 的 TokenFuture 供应商插件。假设上游提供 OpenAI 兼容的 `GE
 - X 评论必须由用户显式选择 TokenFuture 账号；状态文件不保存明文用户名或 Token；X 使用 Magpie 配置目录下的独立 Edge/Chromium 配置，默认优先 Microsoft Edge。
 - TokenFuture 账号卡片通过 `auth.usage.actions` 暴露 X 评论按钮：未选中时显示“设为 X 评论账号”，选中后展开“已选为 X 评论账号 / 登录 X 账号 / 检查 X 活动 / 立即参与 X 评论”，由 `auth.action` 执行。
 - 插件在 Magpie 宿主中默认启动 X 评论每日任务：每天本地时间 `15:30` 检查一次并自动评论；Magpie 在当天 `15:30` 后启动时约 30 秒后补跑一次。`xPromoAuto=false` 可关闭，`xPromoAt` 可改时间。自动任务与手动按钮共用同一工具和状态，避免重复评论。
+- `magpie.panels` 在 TokenFuture 供应商编辑器内嵌 `panel/x-promo.html`，通过 `magpie.page.service` 的本地 `127.0.0.1:3477` 服务调用同一个 X 评论工具；面板提供账号选择、登录 X、检查、立即评论和自动任务状态。
 - X 评论相关中间文件默认使用系统临时目录，可由 `xPromoTmpDir` 覆盖；浏览器登录配置不得进入 Git。
 - 新逻辑先补测试；交付前跑 `node --check index.mjs` 与 `node --test`。

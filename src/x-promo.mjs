@@ -13,6 +13,8 @@ import net from "node:net";
 import { homedir as getHomeDir, platform as getPlatform, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
+export { startXPromoPanelServer } from "./x-promo-panel-server.mjs";
+
 const TOKENFUTURE_API = "https://tokenfuture.si/api/v1";
 const DEFAULT_PROXY_URL = "http://127.0.0.1:7890";
 const X_HOME_URL = "https://x.com/home";

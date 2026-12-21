@@ -35,19 +35,17 @@ TokenFuture 的签到接口只接受网页登录态，不接受 API Key。推荐
 
 ### 首次设置
 
-1. 在 TokenFuture 账号卡片上点击 **设为 X 评论账号**。卡片会刷新并显示：
-   - **已选为 X 评论账号**
-   - **登录 X 账号**
-   - **检查 X 活动**
-   - **立即参与 X 评论**
+1. 打开 TokenFuture 供应商编辑器，滚动到底部的 **X 评论福利** 面板。
+2. 在面板里选择参与评论的 TokenFuture 账号。
+3. 点 **登录 X 账号**，在打开的专用 Edge 窗口里登录自己的 X 账号，登录完成后关闭窗口。
 
-2. 点 **登录 X 账号**，在打开的专用 Edge 窗口里登录自己的 X 账号，登录完成后关闭窗口。
-
-3. 之后无需操作。插件在 Magpie 运行期间：
+4. 之后无需操作。插件在 Magpie 运行期间：
    - 每天本地时间 `15:30` 读取一次 TokenFuture 公告；
    - 如果 Magpie 当天 `15:30` 后才启动，会在启动约 30 秒后补跑一次；
    - 发现新的 X 评论福利帖且当前 TokenFuture 用户名尚未评论时，自动评论并验证；
    - 已处理的活动不会重复评论；没有新活动时不会启动浏览器。
+
+同一面板也提供 **检查 X 活动** 和 **立即参与 X 评论** 按钮。插件另外提供 Magpie 工具、独立页面和 Usage 卡片按钮，均使用同一套选择与状态。
 
 也可以使用命令完成同一套操作：
 
@@ -78,7 +76,8 @@ magpie tool magpie-tokenfuture_x_promo --action run     # 需要时发送评论
   "xPromoProxyProgram": "",
   "xPromoTmpDir": "",
   "xPromoAuto": true,
-  "xPromoAt": "15:30"
+  "xPromoAt": "15:30",
+  "xPromoPanelPort": 3477
 }
 ```
 

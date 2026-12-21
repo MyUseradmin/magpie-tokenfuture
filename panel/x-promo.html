@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>X 评论福利</title>
+    <script src="_magpie/bridge.js"></script>
+    <link rel="stylesheet" href="x-promo.css" />
+    <script type="module" src="x-promo.js"></script>
+  </head>
+  <body>
+    <section id="promo-root" class="promo" hidden aria-labelledby="promo-title">
+      <header class="promo-head">
+        <div>
+          <h2 id="promo-title">X 评论福利</h2>
+          <p id="promo-summary" class="muted">正在读取状态</p>
+        </div>
+        <button id="promo-refresh" type="button">刷新</button>
+      </header>
+
+      <div id="promo-accounts" class="accounts" aria-label="TokenFuture 账号"></div>
+
+      <div class="actions" aria-label="X 评论操作">
+        <button id="promo-login" type="button">登录 X 账号</button>
+        <button id="promo-check" type="button">检查 X 活动</button>
+        <button id="promo-run" type="button">立即参与 X 评论</button>
+      </div>
+
+      <div id="promo-confirm" class="confirm" hidden>
+        <p>将使用当前 TokenFuture 账号和专用 X 登录账号发表评论，确认执行？</p>
+        <div class="actions">
+          <button id="promo-confirm-run" type="button" class="primary">确认发表</button>
+          <button id="promo-confirm-cancel" type="button">取消</button>
+        </div>
+      </div>
+
+      <p id="promo-status" class="status muted" aria-live="polite"></p>
+      <p id="promo-error" class="error" role="alert" hidden></p>
+    </section>
+  </body>
+</html>
