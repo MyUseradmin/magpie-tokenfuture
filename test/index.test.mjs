@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -139,6 +139,15 @@ test("config preserves an existing provider api", async () => {
   const provider = config.provider.tokenfuture;
   assert.equal(provider.api, "https://relay.example.com/v1");
   assert.equal(provider.models[FALLBACK_IDS[0]].api.url, "https://relay.example.com/v1");
+});
+
+test("ships the TokenFuture icon in plugin metadata and auth", async () => {
+  const manifest = JSON.parse(
+    readFileSync(new URL("../package.json", import.meta.url), "utf8"),
+  );
+  assert.match(manifest.magpie.icon, /^data:image\/svg\+xml;base64,/);
+  const plugin = await TokenFuturePlugin({}, { env: {} });
+  assert.equal(plugin.auth.icon, manifest.magpie.icon);
 });
 
 test("normalizeBase accepts clean https and rejects unsafe shapes", () => {
