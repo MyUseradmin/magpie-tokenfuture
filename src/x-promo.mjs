@@ -227,6 +227,10 @@ function readXPromoState(paths) {
   }
 }
 
+export function xPromoSelectedAccountId(paths) {
+  return readXPromoState(paths).selectedAccountId;
+}
+
 function writeXPromoState(paths, state) {
   mkdirSync(paths.dataRoot, { recursive: true });
   writeFileSync(paths.stateFile, `${JSON.stringify(state, null, 2)}\n`, "utf8");

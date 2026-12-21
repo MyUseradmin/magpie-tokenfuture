@@ -16,5 +16,6 @@ Magpie 的 TokenFuture 供应商插件。假设上游提供 OpenAI 兼容的 `GE
 - 动态模型目录失败时回退静态列表并打 `magpie.fellBack` 标记；401/403 必须向上抛出。
 - API 地址只接受 HTTPS、无端口、无 userinfo；默认常量与 `options.baseUrl`、`TOKENFUTURE_BASE_URL` 优先级为 options > env > 默认。
 - X 评论必须由用户显式选择 TokenFuture 账号；状态文件不保存明文用户名或 Token；X 使用 Magpie 配置目录下的独立 Edge/Chromium 配置，默认优先 Microsoft Edge。
+- TokenFuture 账号卡片通过 `auth.usage.actions` 暴露 `x-promo-select`，由 `auth.action` 保存选择；选中账号显示“已选为 X 评论账号”。
 - X 评论相关中间文件默认使用系统临时目录，可由 `xPromoTmpDir` 覆盖；浏览器登录配置不得进入 Git。
 - 新逻辑先补测试；交付前跑 `node --check index.mjs` 与 `node --test`。

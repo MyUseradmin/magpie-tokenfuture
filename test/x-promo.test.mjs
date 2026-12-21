@@ -13,6 +13,7 @@ import {
   summarizeAccounts,
   usernameDigest,
 } from "../src/x-promo.mjs";
+import { createTokenFuturePlugin } from "../index.mjs";
 
 function withTempDir(fn) {
   const directory = mkdtempSync(join(tmpdir(), "tokenfuture-x-promo-test-"));
@@ -85,6 +86,12 @@ function fakeFetch() {
             },
           ],
         }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (String(url).endsWith("/usage")) {
+      return new Response(
+        JSON.stringify({ balance: 24.5, isValid: true, daily_usage: [] }),
         { status: 200, headers: { "content-type": "application/json" } },
       );
     }
@@ -220,5 +227,41 @@ test("login_x launches with the persistent dedicated profile", async () => {
     assert.equal(result.opened, true);
     assert.equal(launched.browserPath, "C:\\Edge\\msedge.exe");
     assert.equal(launched.profileDir, paths.profileDir);
+  });
+});
+
+test("account cards expose a selectable X promo action that persists the choice", async () => {
+  await withTempDir(async (directory) => {
+    const paths = fixture(directory);
+    const auth = {
+      type: "oauth",
+      key: "sk-test",
+      access: "token-main",
+      refresh: "refresh-main",
+      uid: 9781,
+      accountId: "tf-aaaa1111",
+    };
+    const plugin = createTokenFuturePlugin(
+      {
+        magpieConfigDir: paths.configRoot,
+        xPromoDataDir: paths.dataRoot,
+        xPromoTmpDir: paths.tmpRoot,
+        env: {},
+        fetchImpl: fakeFetch(),
+      },
+      {},
+    );
+    assert.equal(typeof plugin.auth.action, "function");
+    const before = await plugin.auth.usage(async () => auth);
+    assert.equal(before.actions[0].id, "x-promo-select");
+    assert.equal(before.actions[0].label, "设为 X 评论账号");
+    const result = await plugin.auth.action(async () => auth, {}, {
+      id: "x-promo-select",
+    });
+    assert.match(result.message, /已设为 X 评论账号/);
+    const state = JSON.parse(readFileSync(paths.stateFile, "utf8"));
+    assert.equal(state.selectedAccountId, "9781");
+    const after = await plugin.auth.usage(async () => auth);
+    assert.equal(after.actions[0].label, "已选为 X 评论账号");
   });
 });

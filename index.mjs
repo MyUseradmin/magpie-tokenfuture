@@ -11,7 +11,11 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 
-import { createXPromoTool, resolveXPromoPaths } from "./src/x-promo.mjs";
+import {
+  createXPromoTool,
+  resolveXPromoPaths,
+  xPromoSelectedAccountId,
+} from "./src/x-promo.mjs";
 
 const PROVIDER = "tokenfuture";
 const PROVIDER_NAME = "TokenFuture";
@@ -1779,6 +1783,21 @@ export function createTokenFuturePlugin(options = {}, context = {}) {
     proxy: String(options.xPromoProxy ?? "").trim() || undefined,
     proxyProgram: String(options.xPromoProxyProgram || "").trim() || undefined,
   });
+  const xPromoCardActions = (auth) => {
+    const uid = auth?.uid == null ? "" : String(auth.uid);
+    if (!uid) return [];
+    const selected = xPromoSelectedAccountId(xPromoPaths) === uid;
+    return [
+      {
+        id: "x-promo-select",
+        label: selected ? "已选为 X 评论账号" : "设为 X 评论账号",
+        labels: {
+          zh: selected ? "已选为 X 评论账号" : "设为 X 评论账号",
+          en: selected ? "Selected for X promo" : "Use for X promo",
+        },
+      },
+    ];
+  };
 
   return {
     config(config) {
@@ -1983,7 +2002,7 @@ export function createTokenFuturePlugin(options = {}, context = {}) {
       },
       async usage(getAuth, _provider, usageOptions = {}) {
         const auth = await getAuth().catch(() => undefined);
-        return runUsage({
+        const usage = await runUsage({
           auth,
           client,
           fetchImpl,
@@ -1991,6 +2010,33 @@ export function createTokenFuturePlugin(options = {}, context = {}) {
           env,
           signal: usageOptions?.signal,
         });
+        const actions = xPromoCardActions(auth);
+        return actions.length ? { ...usage, actions } : usage;
+      },
+      async action(getAuth, _provider, { id } = {}) {
+        if (id !== "x-promo-select") {
+          throw new Error(`TokenFuture 不支持的操作：${String(id ?? "")}`);
+        }
+        const auth = await getAuth().catch(() => undefined);
+        const target = auth?.uid ?? auth?.accountId;
+        if (target == null || !String(target).trim()) {
+          throw new Error("当前 TokenFuture 账号缺少可选择的身份信息");
+        }
+        const selected = await xPromoTool.execute({
+          action: "select",
+          account: String(target),
+        });
+        const chosen = selected.accounts?.find((account) => account.selected);
+        const message = chosen
+          ? `已设为 X 评论账号：${chosen.label}`
+          : "已设为 X 评论账号";
+        return {
+          message,
+          messages: {
+            zh: message,
+            en: "Selected this TokenFuture account for X promo.",
+          },
+        };
       },
       async checkin(getAuth) {
         const auth = await getAuth().catch(() => undefined);

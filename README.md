@@ -40,6 +40,8 @@ magpie tool magpie-tokenfuture_x_promo --action accounts
 magpie tool magpie-tokenfuture_x_promo --action select --account <账号id>
 ```
 
+也可以直接在 Magpie 的 TokenFuture 账号卡片上点击 **设为 X 评论账号**；选中后该账号按钮会显示 **已选为 X 评论账号**。这会持久保存同一个选择，无需再运行 `select`。
+
 2. 打开专用登录窗口，用自己的 X 账号登录：
 
 ```powershell
