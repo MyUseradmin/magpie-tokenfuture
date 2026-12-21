@@ -17,6 +17,15 @@ const state = {
   busy: false,
 };
 
+function reportSize() {
+  if (window.parent === window) return;
+  const height = Math.ceil(document.documentElement.getBoundingClientRect().height);
+  window.parent.postMessage(
+    { magpie: 1, method: "size", params: { height } },
+    "*",
+  );
+}
+
 function setError(message) {
   if (!message) {
     errorLine.hidden = true;
@@ -29,11 +38,6 @@ function setError(message) {
 
 function setStatus(message) {
   statusLine.textContent = message || "";
-}
-
-function providerMatches() {
-  const provider = window.magpie?.context?.provider;
-  return !provider?.id || provider.id === "tokenfuture";
 }
 
 function updateButtons() {
@@ -113,6 +117,7 @@ function renderStatus(status) {
   }
   if (!status?.busy && !state.busy) confirmBox.hidden = true;
   updateButtons();
+  reportSize();
 }
 
 async function api(path, options = {}) {
@@ -169,21 +174,19 @@ async function doAction(payload) {
   } finally {
     state.busy = false;
     updateButtons();
+    reportSize();
   }
 }
 
 async function boot() {
-  await window.magpie.ready;
-  if (!providerMatches()) {
-    document.body.hidden = true;
-    return;
+  const params = new URLSearchParams(window.location.search);
+  const theme = params.get("theme");
+  if (theme === "dark" || theme === "light") {
+    document.documentElement.dataset.theme = theme;
   }
+  root.classList.toggle("embedded", params.get("panel") === "1");
   root.hidden = false;
-
-  const options = await window.magpie.options.get().catch(() => ({}));
-  const configuredPort = Number(options?.xPromoPanelPort);
-  const port = Number.isInteger(configuredPort) && configuredPort > 0 ? configuredPort : 3477;
-  state.base = String(window.magpie.service || `http://127.0.0.1:${port}`).replace(/\/+$/, "");
+  state.base = new URL(".", window.location.href).href.replace(/\/+$/, "");
 
   refreshButton.addEventListener("click", () => {
     if (state.busy) return;
@@ -211,11 +214,15 @@ async function boot() {
   confirmRunButton.addEventListener("click", () => {
     void doAction({ action: "run" });
   });
-  window.magpie.onVisibility((visible) => {
-    if (visible && !state.busy) {
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && !state.busy) {
       void loadStatus().catch((error) => setError(error?.message || String(error)));
     }
   });
+  window.addEventListener("resize", reportSize);
+  if (typeof ResizeObserver === "function") {
+    new ResizeObserver(reportSize).observe(document.documentElement);
+  }
 
   try {
     await connect();
@@ -224,6 +231,7 @@ async function boot() {
     setError(error?.message || String(error));
     summary.textContent = "X 评论服务不可用";
     updateButtons();
+    reportSize();
   }
 }
 

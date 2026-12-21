@@ -1,8 +1,11 @@
 import { createServer } from "node:http";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 
 const PANEL_REGISTRY = Symbol.for("magpie-tokenfuture.x-promo-panel");
 const ALLOWED_ACTIONS = new Set(["accounts", "select", "login_x", "check", "run"]);
 const MAX_BODY_BYTES = 64 * 1024;
+const PANEL_DIR = fileURLToPath(new URL("../panel/", import.meta.url));
 
 function localHost(host) {
   return /^(?:127\.0\.0\.1|localhost):\d+$/i.test(String(host || ""));
@@ -28,6 +31,29 @@ function sendJson(response, status, body, origin) {
   }
   response.writeHead(status, headers);
   response.end(JSON.stringify(body));
+}
+
+function sendFile(response, name, contentType, headers = {}) {
+  response.writeHead(200, {
+    "content-type": contentType,
+    "cache-control": "no-store",
+    "x-content-type-options": "nosniff",
+    ...headers,
+  });
+  response.end(readFileSync(`${PANEL_DIR}${name}`));
+}
+
+function appCsp(host) {
+  const origin = `http://${host}`;
+  return [
+    "default-src 'none'",
+    `script-src 'self' ${origin}`,
+    `style-src 'self' ${origin} 'unsafe-inline'`,
+    `connect-src 'self' ${origin} ws://${host}`,
+    "img-src 'self' data:",
+    "base-uri 'none'",
+    "form-action 'none'",
+  ].join("; ");
 }
 
 function readBody(request) {
@@ -100,6 +126,20 @@ export async function startXPromoPanelServer({
     }
     const url = new URL(request.url || "/", `http://${request.headers.host}`);
     try {
+      if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
+        sendFile(response, "app.html", "text/html; charset=utf-8", {
+          "content-security-policy": appCsp(request.headers.host),
+        });
+        return;
+      }
+      if (request.method === "GET" && url.pathname === "/x-promo.css") {
+        sendFile(response, "x-promo.css", "text/css; charset=utf-8");
+        return;
+      }
+      if (request.method === "GET" && url.pathname === "/x-promo.js") {
+        sendFile(response, "x-promo.js", "text/javascript; charset=utf-8");
+        return;
+      }
       if (request.method === "GET" && url.pathname === "/status") {
         sendJson(response, 200, await tool.execute({ action: "status" }), corsOrigin);
         return;

@@ -12,7 +12,7 @@
     "README.md"
   ],
   "scripts": {
-    "check": "node --check index.mjs && node --check src/x-promo.mjs && node --check src/x-promo-panel-server.mjs && node --check panel/x-promo.js && node --check test/index.test.mjs && node --check test/x-promo.test.mjs",
+    "check": "node --check index.mjs && node --check src/x-promo.mjs && node --check src/x-promo-panel-server.mjs && node --check panel/bootstrap.js && node --check panel/x-promo.js && node --check test/index.test.mjs && node --check test/x-promo.test.mjs",
     "test": "node --test"
   },
   "keywords": [

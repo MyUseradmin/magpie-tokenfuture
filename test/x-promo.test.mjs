@@ -470,6 +470,17 @@ test("provider panel service exposes status and gated actions on localhost", asy
   });
   try {
     const base = `http://127.0.0.1:${server.port}`;
+    const app = await fetch(`${base}/`);
+    assert.equal(app.status, 200);
+    assert.match(app.headers.get("content-type") || "", /^text\/html/i);
+    assert.match(app.headers.get("content-security-policy") || "", /connect-src/);
+    assert.match(await app.text(), /x-promo\.js/);
+    const script = await fetch(`${base}/x-promo.js`);
+    assert.equal(script.status, 200);
+    assert.match(script.headers.get("content-type") || "", /javascript/i);
+    const style = await fetch(`${base}/x-promo.css`);
+    assert.equal(style.status, 200);
+    assert.match(style.headers.get("content-type") || "", /text\/css/i);
     const status = await fetch(`${base}/status`);
     assert.equal(status.status, 200);
     assert.equal((await status.json()).selectedAccountId, "9781");
@@ -498,6 +509,17 @@ test("plugin manifest embeds the panel in the provider editor", () => {
   assert.equal(manifest.magpie.panels?.[0]?.slot, "provider");
   assert.equal(manifest.magpie.panels?.[0]?.file, "panel/x-promo.html");
   assert.equal(manifest.magpie.page?.service?.port, 3477);
+  const bootstrap = readFileSync(
+    new URL("../panel/bootstrap.js", import.meta.url),
+    "utf8",
+  );
+  const shell = readFileSync(
+    new URL("../panel/x-promo.html", import.meta.url),
+    "utf8",
+  );
+  assert.match(shell, /bootstrap\.js/);
+  assert.doesNotMatch(shell, /type="module"/);
+  assert.match(bootstrap, /location\.replace/);
 });
 
 test("account cards expose a selectable X promo action that persists the choice", async () => {
