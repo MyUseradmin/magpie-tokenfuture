@@ -914,6 +914,140 @@ async function runPromoAction({ paths, settings, action, args }) {
   }
 }
 
+const AUTOMATION_REGISTRY = Symbol.for("magpie-tokenfuture.x-promo-automation");
+
+export function createXPromoAutomation(settings = {}) {
+  const paths = settings.paths;
+  if (!paths?.stateFile) throw new Error("X 评论自动执行缺少状态路径");
+  const tool = settings.tool;
+  if (typeof tool?.execute !== "function") {
+    throw new Error("X 评论自动执行缺少工具");
+  }
+  const enabled = settings.enabled !== false;
+  const intervalMs = Math.max(60_000, Number(settings.intervalMs || 10 * 60_000));
+  const initialDelayMs = Math.max(0, Number(settings.initialDelayMs ?? 30_000));
+  const logger = settings.logger ?? (() => {});
+  const setTimeoutImpl = settings.setTimeoutImpl ?? setTimeout;
+  const setIntervalImpl = settings.setIntervalImpl ?? setInterval;
+  const clearTimeoutImpl = settings.clearTimeoutImpl ?? clearTimeout;
+  const clearIntervalImpl = settings.clearIntervalImpl ?? clearInterval;
+  const timers = [];
+  const statusState = {
+    enabled,
+    intervalMinutes: intervalMs / 60_000,
+    startedAt: null,
+    lastCheckAt: null,
+    lastOutcome: null,
+    lastError: "",
+  };
+  let activeRun = null;
+  let stopped = true;
+
+  async function runOnce() {
+    if (!enabled) {
+      statusState.lastCheckAt = new Date().toISOString();
+      statusState.lastOutcome = "disabled";
+      return { outcome: "ignored", reason: "disabled" };
+    }
+    if (activeRun) return { outcome: "ignored", reason: "busy" };
+    activeRun = (async () => {
+      statusState.lastCheckAt = new Date().toISOString();
+      try {
+        const state = readXPromoState(paths);
+        if (!state.selectedAccountId) {
+          statusState.lastOutcome = "no-account";
+          statusState.lastError = "";
+          return { outcome: "ignored", reason: "no-account" };
+        }
+        if (!existsSync(paths.profileDir)) {
+          statusState.lastOutcome = "x-not-signed-in";
+          statusState.lastError = "";
+          return { outcome: "ignored", reason: "x-not-signed-in" };
+        }
+        const result = await tool.execute({ action: "run" });
+        statusState.lastOutcome = result?.outcome ?? "done";
+        statusState.lastError = "";
+        if (
+          ["commented", "sent-unconfirmed", "already-present"].includes(
+            statusState.lastOutcome,
+          )
+        ) {
+          logger(`[x-promo] 自动评论：${statusState.lastOutcome}`);
+        }
+        return result ?? { outcome: "done" };
+      } catch (error) {
+        const message = error?.message || String(error);
+        statusState.lastOutcome = "error";
+        statusState.lastError = message;
+        logger(`[x-promo] 自动评论失败：${message}`);
+        return { outcome: "error", message };
+      }
+    })();
+    try {
+      return await activeRun;
+    } finally {
+      activeRun = null;
+    }
+  }
+
+  const automation = {
+    runOnce,
+    start() {
+      if (!enabled || !stopped) return automation;
+      stopped = false;
+      statusState.startedAt = new Date().toISOString();
+      const initial = setTimeoutImpl(() => {
+        void runOnce();
+      }, initialDelayMs);
+      initial?.unref?.();
+      timers.push({ kind: "timeout", handle: initial });
+      const periodic = setIntervalImpl(() => {
+        void runOnce();
+      }, intervalMs);
+      periodic?.unref?.();
+      timers.push({ kind: "interval", handle: periodic });
+      return automation;
+    },
+    stop() {
+      stopped = true;
+      for (const timer of timers) {
+        try {
+          if (timer.kind === "timeout") clearTimeoutImpl(timer.handle);
+          else clearIntervalImpl(timer.handle);
+        } catch {}
+      }
+      timers.length = 0;
+      return automation;
+    },
+    status() {
+      return {
+        ...statusState,
+        running: Boolean(activeRun),
+        stopped,
+      };
+    },
+  };
+  return automation;
+}
+
+export function startXPromoAutomation(settings = {}) {
+  const automation = createXPromoAutomation(settings);
+  const key = resolve(settings.paths.stateFile);
+  const registry = (globalThis[AUTOMATION_REGISTRY] ??= new Map());
+  registry.get(key)?.stop();
+  registry.set(key, automation);
+  return automation.start();
+}
+
+export function stopXPromoAutomation(paths) {
+  if (!paths?.stateFile) return;
+  const key = resolve(paths.stateFile);
+  const registry = globalThis[AUTOMATION_REGISTRY];
+  const automation = registry?.get(key);
+  automation?.stop();
+  registry?.delete(key);
+}
+
 export function createXPromoTool(settings = {}) {
   const env = settings.env ?? process.env;
   const platform = settings.platform ?? getPlatform();
@@ -991,6 +1125,7 @@ export function createXPromoTool(settings = {}) {
         accounts,
         accountsError: error,
         xProfileReady: existsSync(paths.profileDir),
+        auto: settings.getAutomationStatus?.() ?? null,
         browser:
           settings.browserPath ||
           findXBrowser({ env, platform, homeDirectory }),

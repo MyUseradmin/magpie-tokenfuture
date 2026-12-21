@@ -7,6 +7,7 @@ import { join } from "node:path";
 import {
   X_PROMO_ACTIONS,
   REPLY_BOX_SELECTOR,
+  createXPromoAutomation,
   createXPromoTool,
   findXBrowser,
   loadTokenFutureAccounts,
@@ -234,6 +235,70 @@ test("login_x launches with the persistent dedicated profile", async () => {
     assert.equal(result.opened, true);
     assert.equal(launched.browserPath, "C:\\Edge\\msedge.exe");
     assert.equal(launched.profileDir, paths.profileDir);
+  });
+});
+
+test("background automation skips until an account and X profile are ready", async () => {
+  await withTempDir(async (directory) => {
+    const paths = fixture(directory);
+    let calls = 0;
+    const automation = createXPromoAutomation({
+      paths,
+      tool: {
+        execute: async () => {
+          calls += 1;
+          return { outcome: "commented" };
+        },
+      },
+    });
+    const noAccount = await automation.runOnce();
+    assert.equal(noAccount.outcome, "ignored");
+    assert.equal(noAccount.reason, "no-account");
+    assert.equal(calls, 0);
+    mkdirSync(paths.dataRoot, { recursive: true });
+    writeFileSync(
+      paths.stateFile,
+      JSON.stringify({ selectedAccountId: "9781", tweets: {} }),
+    );
+    const noProfile = await automation.runOnce();
+    assert.equal(noProfile.outcome, "ignored");
+    assert.equal(noProfile.reason, "x-not-signed-in");
+    assert.equal(calls, 0);
+    mkdirSync(paths.profileDir, { recursive: true });
+    const ran = await automation.runOnce();
+    assert.equal(ran.outcome, "commented");
+    assert.equal(calls, 1);
+    assert.equal(automation.status().lastOutcome, "commented");
+  });
+});
+
+test("background automation can be disabled and records command failures", async () => {
+  await withTempDir(async (directory) => {
+    const paths = fixture(directory);
+    mkdirSync(paths.dataRoot, { recursive: true });
+    mkdirSync(paths.profileDir, { recursive: true });
+    writeFileSync(
+      paths.stateFile,
+      JSON.stringify({ selectedAccountId: "9781", tweets: {} }),
+    );
+    const disabled = createXPromoAutomation({
+      paths,
+      enabled: false,
+      tool: { execute: async () => ({ outcome: "commented" }) },
+    });
+    assert.equal((await disabled.runOnce()).reason, "disabled");
+
+    const failed = createXPromoAutomation({
+      paths,
+      tool: {
+        execute: async () => {
+          throw new Error("X 登录已失效");
+        },
+      },
+    });
+    const result = await failed.runOnce();
+    assert.equal(result.outcome, "error");
+    assert.match(failed.status().lastError, /X 登录已失效/);
   });
 });
 

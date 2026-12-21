@@ -1,6 +1,6 @@
 {
   "name": "magpie-tokenfuture",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Magpie provider plugin for TokenFuture: OpenAI-compatible chat, browser sign-in, balance display, daily check-in and X promo tool.",
   "type": "module",
   "main": "./index.mjs",
@@ -33,11 +33,13 @@
       "xPromoBrowser": "",
       "xPromoProxy": "",
       "xPromoProxyProgram": "",
-      "xPromoTmpDir": ""
+      "xPromoTmpDir": "",
+      "xPromoAuto": true,
+      "xPromoCheckMinutes": 10
     },
     "summary": {
-      "zh": "填入 API Key 即可对话；网页登录会自动导入账号、显示余额并每日签到；内置 X 评论福利工具，可选 TokenFuture 账号并用专用 Edge 配置登录 X。",
-      "en": "Paste an API key for chat, or use browser sign-in to import accounts, show balances and run daily check-in. Includes an X promo tool with TokenFuture account selection and a dedicated Edge login profile."
+      "zh": "填入 API Key 即可对话；网页登录会自动导入账号、显示余额并每日签到；内置 X 评论福利工具，选定 TokenFuture 账号并登录专用 Edge 后会在后台自动监听并评论。",
+      "en": "Paste an API key for chat, or use browser sign-in to import accounts, show balances and run daily check-in. Includes an X promo tool that monitors and comments automatically after selecting a TokenFuture account and signing in to X in a dedicated Edge profile."
     }
   }
 }

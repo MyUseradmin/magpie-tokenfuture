@@ -31,38 +31,41 @@ TokenFuture 的签到接口只接受网页登录态，不接受 API Key。推荐
 
 ## X 评论福利工具
 
-插件提供 Magpie 工具 `magpie-tokenfuture_x_promo`，朋友不需要单独复制 `x-promo` 脚本。
+插件提供 Magpie 工具 `magpie-tokenfuture_x_promo`，并自带后台自动评论，不需要单独复制 `x-promo` 脚本，也不需要系统计划任务。
 
-1. 列出已登录的 TokenFuture 账号并选择参与评论的账号：
+### 首次设置
+
+1. 在 TokenFuture 账号卡片上点击 **设为 X 评论账号**。卡片会刷新并显示：
+   - **已选为 X 评论账号**
+   - **登录 X 账号**
+   - **检查 X 活动**
+   - **立即参与 X 评论**
+
+2. 点 **登录 X 账号**，在打开的专用 Edge 窗口里登录自己的 X 账号，登录完成后关闭窗口。
+
+3. 之后无需操作。插件在 Magpie 运行期间：
+   - 加载约 30 秒后检查一次；
+   - 之后每 10 分钟读取 TokenFuture 公告；
+   - 发现新的 X 评论福利帖且当前 TokenFuture 用户名尚未评论时，自动评论并验证；
+   - 已处理的活动不会重复评论。
+
+也可以使用命令完成同一套操作：
 
 ```powershell
 magpie tool magpie-tokenfuture_x_promo --action accounts
 magpie tool magpie-tokenfuture_x_promo --action select --account <账号id>
 ```
 
-也可以直接在 Magpie 的 TokenFuture 账号卡片上完成：
-
-1. 点击 **设为 X 评论账号**。
-2. 卡片刷新后会显示 **已选为 X 评论账号 / 登录 X 账号 / 检查 X 活动 / 立即参与 X 评论**。
-3. 点 **登录 X 账号** 登录专用 Edge；关闭窗口后点 **检查 X 活动**；确认无误再点 **立即参与 X 评论**。
-
-“立即参与 X 评论”会先弹出确认框。按钮动作与下面 CLI 使用的选择、登录、检查和执行是同一套状态，无需重复操作。
-
-2. 打开专用登录窗口，用自己的 X 账号登录：
+手动登录、检查和执行：
 
 ```powershell
 magpie tool magpie-tokenfuture_x_promo --action login_x
-```
-
-默认优先使用 **Microsoft Edge**，找不到时再尝试 Chrome / Brave / Chromium。登录配置保存在 Magpie 配置目录的 `plugin-data/tokenfuture-x-promo/x-profile`，不会读取朋友日常浏览器的 Cookie。登录完成后手动关闭窗口。
-
-3. 检查或执行评论：
-
-```powershell
 magpie tool magpie-tokenfuture_x_promo --action status
 magpie tool magpie-tokenfuture_x_promo --action check   # 只检查，不发送
 magpie tool magpie-tokenfuture_x_promo --action run     # 需要时发送评论
 ```
+
+默认优先使用 **Microsoft Edge**，找不到时再尝试 Chrome / Brave / Chromium。登录配置保存在 Magpie 配置目录的 `plugin-data/tokenfuture-x-promo/x-profile`，不会读取朋友日常浏览器的 Cookie。手动“立即参与 X 评论”会先弹出确认框。
 
 参与评论的是第 1 步选中的 **TokenFuture 账号的平台用户名**；X 发布身份是第 2 步登录到专用配置里的 X 账号。状态只保存用户名的不可逆摘要，不保存明文用户名。
 
@@ -73,11 +76,13 @@ magpie tool magpie-tokenfuture_x_promo --action run     # 需要时发送评论
   "xPromoBrowser": "",
   "xPromoProxy": "",
   "xPromoProxyProgram": "",
-  "xPromoTmpDir": ""
+  "xPromoTmpDir": "",
+  "xPromoAuto": true,
+  "xPromoCheckMinutes": 10
 }
 ```
 
-`xPromoProxy` 留空时优先复用本机已开放的 `127.0.0.1:7890`，否则让浏览器使用系统网络设置；`xPromoProxyProgram` 用于运行评论时自动启动代理客户端。工具本身不创建后台定时器；每日自动执行可由 Magpie 自动化或系统计划任务调用 `--action run`。
+`xPromoAuto` 默认开启，`xPromoCheckMinutes` 默认 10 分钟；设为 `false` 可关闭后台自动评论。`xPromoProxy` 留空时优先复用本机已开放的 `127.0.0.1:7890`，否则让浏览器使用系统网络设置；`xPromoProxyProgram` 用于运行评论时自动启动代理客户端。X 登录失效会自动停止本次评论并写日志，重新点一次 **登录 X 账号** 即可恢复。插件自动评论需要 Magpie 处于运行状态。
 
 ### 手动方式（备用）
 
