@@ -11,6 +11,7 @@ import {
   createXPromoTool,
   findXBrowser,
   loadTokenFutureAccounts,
+  nextXPromoRunAt,
   resolveXPromoPaths,
   summarizeAccounts,
   usernameDigest,
@@ -299,6 +300,55 @@ test("background automation can be disabled and records command failures", async
     const result = await failed.runOnce();
     assert.equal(result.outcome, "error");
     assert.match(failed.status().lastError, /X 登录已失效/);
+  });
+});
+
+test("daily X promo schedule resolves the next 15:30 run", () => {
+  const before = nextXPromoRunAt(
+    "15:30",
+    new Date(2026, 11, 21, 15, 0, 0),
+  );
+  assert.equal(before.getDate(), 21);
+  assert.equal(before.getHours(), 15);
+  assert.equal(before.getMinutes(), 30);
+  const after = nextXPromoRunAt(
+    "15:30",
+    new Date(2026, 11, 21, 15, 31, 0),
+  );
+  assert.equal(after.getDate(), 22);
+  assert.equal(after.getHours(), 15);
+  assert.equal(after.getMinutes(), 30);
+});
+
+test("background automation uses one daily timer instead of interval polling", async () => {
+  await withTempDir(async (directory) => {
+    const paths = fixture(directory);
+    let timeoutCalls = 0;
+    let intervalCalls = 0;
+    let scheduledDelay = null;
+    const automation = createXPromoAutomation({
+      paths,
+      tool: { execute: async () => ({ outcome: "skipped" }) },
+      scheduleAt: "15:30",
+      now: () => new Date(2026, 11, 21, 15, 0, 0),
+      setTimeoutImpl: (_callback, delay) => {
+        timeoutCalls += 1;
+        scheduledDelay = delay;
+        return { unref() {} };
+      },
+      setIntervalImpl: () => {
+        intervalCalls += 1;
+        return { unref() {} };
+      },
+      clearTimeoutImpl: () => {},
+      clearIntervalImpl: () => {},
+    });
+    automation.start();
+    assert.equal(timeoutCalls, 1);
+    assert.equal(intervalCalls, 0);
+    assert.equal(scheduledDelay, 30 * 60 * 1000);
+    assert.equal(new Date(automation.status().nextRunAt).getMinutes(), 30);
+    automation.stop();
   });
 });
 

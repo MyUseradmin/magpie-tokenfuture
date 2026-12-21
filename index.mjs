@@ -26,7 +26,7 @@ const WEBSITE = "https://tokenfuture.si";
 const WEB_API = "https://tokenfuture.si/api/v1";
 const LOGIN_URL = `${WEBSITE}/login`;
 const SDK = "@ai-sdk/openai-compatible";
-const VERSION = "0.6.0";
+const VERSION = "0.6.1";
 const ICON =
   "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA1MTIgNTEyIiByb2xlPSJpbWciIGFyaWEtbGFiZWxsZWRieT0idGl0bGUgZGVzYyI+CiAgPHRpdGxlIGlkPSJ0aXRsZSI+U3ViMkFQSTwvdGl0bGU+CiAgPGRlc2MgaWQ9ImRlc2MiPkFuIGludGVybG9ja2luZyBTIHN5bWJvbCByZXByZXNlbnRpbmcgc3Vic2NyaXB0aW9uIHJvdXRpbmcgaW50byBBUElzLjwvZGVzYz4KICA8ZGVmcz4KICAgIDxsaW5lYXJHcmFkaWVudCBpZD0iczJhLWJnIiB4MT0iNzIiIHkxPSI0NCIgeDI9IjQ0MiIgeTI9IjQ3OCIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiPgogICAgICA8c3RvcCBzdG9wLWNvbG9yPSIjMTQyQjU2Ii8+CiAgICAgIDxzdG9wIG9mZnNldD0iLjUyIiBzdG9wLWNvbG9yPSIjMEExQTM5Ii8+CiAgICAgIDxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iIzA2MTEyNyIvPgogICAgPC9saW5lYXJHcmFkaWVudD4KICAgIDxyYWRpYWxHcmFkaWVudCBpZD0iczJhLWFtYmllbnQiIGN4PSIwIiBjeT0iMCIgcj0iMSIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiIGdyYWRpZW50VHJhbnNmb3JtPSJ0cmFuc2xhdGUoMTY4IDkyKSByb3RhdGUoNTEpIHNjYWxlKDM0MiAzODIpIj4KICAgICAgPHN0b3Agc3RvcC1jb2xvcj0iIzNFNjhCMCIgc3RvcC1vcGFjaXR5PSIuMjgiLz4KICAgICAgPHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjM0U2OEIwIiBzdG9wLW9wYWNpdHk9IjAiLz4KICAgIDwvcmFkaWFsR3JhZGllbnQ+CiAgICA8bGluZWFyR3JhZGllbnQgaWQ9InMyYS1icmFuZCIgeDE9IjQiIHkxPSI0IiB4Mj0iMjAiIHkyPSIyMCIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiPgogICAgICA8c3RvcCBzdG9wLWNvbG9yPSIjNzlGNEJEIi8+CiAgICAgIDxzdG9wIG9mZnNldD0iLjQ4IiBzdG9wLWNvbG9yPSIjMzlEOUU3Ii8+CiAgICAgIDxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iIzM4NzVGNiIvPgogICAgPC9saW5lYXJHcmFkaWVudD4KICAgIDxmaWx0ZXIgaWQ9InMyYS1zaGFkb3ciIHg9Ii0yNSUiIHk9Ii0yNSUiIHdpZHRoPSIxNTAlIiBoZWlnaHQ9IjE2NSUiIGNvbG9yLWludGVycG9sYXRpb24tZmlsdGVycz0ic1JHQiI+CiAgICAgIDxmZURyb3BTaGFkb3cgZHg9IjAiIGR5PSIuNTUiIHN0ZERldmlhdGlvbj0iLjY1IiBmbG9vZC1jb2xvcj0iIzAyMDgxNyIgZmxvb2Qtb3BhY2l0eT0iLjM0Ii8+CiAgICA8L2ZpbHRlcj4KICA8L2RlZnM+CgogIDxyZWN0IHg9IjE2IiB5PSIxNiIgd2lkdGg9IjQ4MCIgaGVpZ2h0PSI0ODAiIHJ4PSIxMjAiIGZpbGw9InVybCgjczJhLWJnKSIvPgogIDxyZWN0IHg9IjE2IiB5PSIxNiIgd2lkdGg9IjQ4MCIgaGVpZ2h0PSI0ODAiIHJ4PSIxMjAiIGZpbGw9InVybCgjczJhLWFtYmllbnQpIi8+CiAgPHJlY3QgeD0iMTYuNzUiIHk9IjE2Ljc1IiB3aWR0aD0iNDc4LjUiIGhlaWdodD0iNDc4LjUiIHJ4PSIxMTkuMjUiIGZpbGw9Im5vbmUiIHN0cm9rZT0iI0E1QkZGRiIgc3Ryb2tlLW9wYWNpdHk9Ii4xNiIgc3Ryb2tlLXdpZHRoPSIxLjUiLz4KCiAgPGcgdHJhbnNmb3JtPSJ0cmFuc2xhdGUoNTIgNTIpIHNjYWxlKDE3KSIgZmlsbD0ibm9uZSIgc3Ryb2tlPSJ1cmwoI3MyYS1icmFuZCkiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCIgc3Ryb2tlLXdpZHRoPSIyLjciIGZpbHRlcj0idXJsKCNzMmEtc2hhZG93KSI+CiAgICA8cGF0aCBkPSJtMTkuMjUgNy42NS0yLjU1LTMuMmExLjMzIDEuMzMgMCAwIDAtMS4wMy0uNUg4LjU4Yy0uMzQgMC0uNjcuMTMtLjkxLjM3TDQuMTUgNy42NWMtLjkzLjg4LS42IDEuNTIuNjUgMi4zbDkuNTUgNS45NyIvPgogICAgPHBhdGggZD0ibTQuNzUgMTYuMzUgMi41NSAzLjJjLjI1LjMxLjYzLjUgMS4wMy41aDcuMDljLjM0IDAgLjY3LS4xMy45MS0uMzdsMy41Mi0zLjMzYy45My0uODguNi0xLjUyLS42NS0yLjNMOS42NSA4LjA4Ii8+CiAgPC9nPgo8L3N2Zz4K";
 const FELL_BACK = Symbol.for("magpie.fellBack");
@@ -1795,10 +1795,10 @@ export function createTokenFuturePlugin(options = {}, context = {}) {
     if (!autoEnabled) {
       stopXPromoAutomation(xPromoPaths);
     } else {
-      const configuredMinutes = Number(options.xPromoCheckMinutes ?? 10);
-      const checkMinutes = Number.isFinite(configuredMinutes)
-        ? Math.min(1440, Math.max(1, configuredMinutes))
-        : 10;
+      const configuredAt = String(options.xPromoAt ?? "15:30").trim();
+      const scheduleAt = /^(?:[01]?\d|2[0-3]):[0-5]\d$/.test(configuredAt)
+        ? configuredAt
+        : "15:30";
       const configuredInitial = Number(options.xPromoInitialDelaySeconds ?? 30);
       const initialDelayMs = Number.isFinite(configuredInitial)
         ? Math.max(0, configuredInitial * 1000)
@@ -1807,7 +1807,7 @@ export function createTokenFuturePlugin(options = {}, context = {}) {
         paths: xPromoPaths,
         tool: xPromoTool,
         enabled: true,
-        intervalMs: checkMinutes * 60_000,
+        scheduleAt,
         initialDelayMs,
         logger: (message) => console.log(`[magpie-tokenfuture] ${message}`),
       });

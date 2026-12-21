@@ -916,6 +916,20 @@ async function runPromoAction({ paths, settings, action, args }) {
 
 const AUTOMATION_REGISTRY = Symbol.for("magpie-tokenfuture.x-promo-automation");
 
+function parseScheduleAt(scheduleAt) {
+  const match = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(String(scheduleAt ?? "15:30").trim());
+  if (!match) throw new Error(`X 评论每日时间无效：${String(scheduleAt ?? "")}`);
+  return { hours: Number(match[1]), minutes: Number(match[2]) };
+}
+
+export function nextXPromoRunAt(scheduleAt = "15:30", now = new Date()) {
+  const { hours, minutes } = parseScheduleAt(scheduleAt);
+  const next = new Date(now);
+  next.setHours(hours, minutes, 0, 0);
+  if (next.getTime() <= now.getTime()) next.setDate(next.getDate() + 1);
+  return next;
+}
+
 export function createXPromoAutomation(settings = {}) {
   const paths = settings.paths;
   if (!paths?.stateFile) throw new Error("X 评论自动执行缺少状态路径");
@@ -924,24 +938,44 @@ export function createXPromoAutomation(settings = {}) {
     throw new Error("X 评论自动执行缺少工具");
   }
   const enabled = settings.enabled !== false;
-  const intervalMs = Math.max(60_000, Number(settings.intervalMs || 10 * 60_000));
+  const scheduleAt = String(settings.scheduleAt ?? "15:30");
+  parseScheduleAt(scheduleAt);
   const initialDelayMs = Math.max(0, Number(settings.initialDelayMs ?? 30_000));
+  const nowFn = settings.now ?? (() => new Date());
   const logger = settings.logger ?? (() => {});
   const setTimeoutImpl = settings.setTimeoutImpl ?? setTimeout;
-  const setIntervalImpl = settings.setIntervalImpl ?? setInterval;
   const clearTimeoutImpl = settings.clearTimeoutImpl ?? clearTimeout;
-  const clearIntervalImpl = settings.clearIntervalImpl ?? clearInterval;
-  const timers = [];
   const statusState = {
     enabled,
-    intervalMinutes: intervalMs / 60_000,
+    scheduleAt,
     startedAt: null,
+    nextRunAt: null,
     lastCheckAt: null,
     lastOutcome: null,
     lastError: "",
   };
   let activeRun = null;
+  let timer = null;
   let stopped = true;
+
+  function scheduleNext({ catchUp = false } = {}) {
+    if (!enabled || stopped) return;
+    const current = nowFn();
+    const target = catchUp
+      ? new Date(current.getTime() + initialDelayMs)
+      : nextXPromoRunAt(scheduleAt, current);
+    statusState.nextRunAt = target.toISOString();
+    const delay = Math.max(0, target.getTime() - current.getTime());
+    const handle = setTimeoutImpl(() => {
+      timer = null;
+      void (async () => {
+        await runOnce();
+        if (!stopped) scheduleNext();
+      })();
+    }, delay);
+    handle?.unref?.();
+    timer = handle;
+  }
 
   async function runOnce() {
     if (!enabled) {
@@ -995,28 +1029,23 @@ export function createXPromoAutomation(settings = {}) {
     start() {
       if (!enabled || !stopped) return automation;
       stopped = false;
-      statusState.startedAt = new Date().toISOString();
-      const initial = setTimeoutImpl(() => {
-        void runOnce();
-      }, initialDelayMs);
-      initial?.unref?.();
-      timers.push({ kind: "timeout", handle: initial });
-      const periodic = setIntervalImpl(() => {
-        void runOnce();
-      }, intervalMs);
-      periodic?.unref?.();
-      timers.push({ kind: "interval", handle: periodic });
+      const current = nowFn();
+      statusState.startedAt = current.toISOString();
+      const today = new Date(current);
+      const { hours, minutes } = parseScheduleAt(scheduleAt);
+      today.setHours(hours, minutes, 0, 0);
+      scheduleNext({ catchUp: current.getTime() >= today.getTime() });
       return automation;
     },
     stop() {
       stopped = true;
-      for (const timer of timers) {
+      if (timer != null) {
         try {
-          if (timer.kind === "timeout") clearTimeoutImpl(timer.handle);
-          else clearIntervalImpl(timer.handle);
+          clearTimeoutImpl(timer);
         } catch {}
       }
-      timers.length = 0;
+      timer = null;
+      statusState.nextRunAt = null;
       return automation;
     },
     status() {
