@@ -6,6 +6,7 @@ import { join } from "node:path";
 
 import {
   X_PROMO_ACTIONS,
+  REPLY_BOX_SELECTOR,
   createXPromoTool,
   findXBrowser,
   loadTokenFutureAccounts,
@@ -148,6 +149,12 @@ test("Windows X browser discovery prefers Microsoft Edge", () => {
     fileExists: () => true,
   });
   assert.match(found, /msedge\.exe$/i);
+});
+
+test("reply composer selector covers the Chinese contenteditable X UI", () => {
+  assert.match(REPLY_BOX_SELECTOR, /contenteditable="true"/);
+  assert.match(REPLY_BOX_SELECTOR, /发表您的回复/);
+  assert.match(REPLY_BOX_SELECTOR, /tweetTextarea_0/);
 });
 
 test("x-promo tool requires explicit account selection and persists it", async () => {

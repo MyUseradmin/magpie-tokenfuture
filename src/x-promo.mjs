@@ -27,6 +27,17 @@ export const X_PROMO_ACTIONS = Object.freeze([
   "run",
 ]);
 
+export const REPLY_BOX_SELECTOR = [
+  'textarea[aria-label="Post your reply"]',
+  'textarea[placeholder="Post your reply"]',
+  'textarea[aria-label="发表您的回复"]',
+  'textarea[placeholder="发表您的回复"]',
+  '[data-testid="tweetTextarea_0"][contenteditable="true"]',
+  '[data-testid="tweetTextarea_0"] [contenteditable="true"]',
+  'div[contenteditable="true"][role="textbox"]',
+  '[role="textbox"][contenteditable="true"]',
+].join(", ");
+
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
 export function resolveXPromoPaths({
@@ -582,7 +593,7 @@ async function waitForTweet(cdp, timeoutMs = 45000) {
             ready: document.readyState,
             textLen: document.body ? document.body.innerText.length : 0,
             hasTweet: Boolean(document.querySelector('article')),
-            hasReplyBox: Boolean(document.querySelector('textarea[aria-label="Post your reply"], textarea[placeholder="Post your reply"], [data-testid="tweetTextarea_0"]')),
+            hasReplyBox: Boolean(document.querySelector(${JSON.stringify(REPLY_BOX_SELECTOR)})),
             hasLoginWall: Boolean(document.querySelector('input[name="text"], input[autocomplete="username"]')) || /\\/i\\/flow\\/login|\\/login/i.test(location.href),
             hasNetworkError: /chrome-error:\\/\\/|ERR_[A-Z_]+|This site can.t be reached|无法访问此网站/.test(location.href + "\\n" + (document.body ? document.body.innerText : ""))
           })`,
@@ -632,40 +643,75 @@ async function hasComment(cdp, username) {
 }
 
 async function fillReply(cdp, text) {
-  const focused = await evaluate(
-    cdp,
-    `(() => {
-      const box = document.querySelector('textarea[aria-label="Post your reply"], textarea[placeholder="Post your reply"]');
-      if (!box) return "none";
-      box.focus();
-      const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set;
-      setter.call(box, "");
-      box.dispatchEvent(new Event("input", { bubbles: true }));
-      return "ok";
-    })()`,
-  );
+  let focused = "none";
+  for (let attempt = 0; attempt < 30 && focused === "none"; attempt++) {
+    focused = await evaluate(
+      cdp,
+      `(() => {
+        const box = document.querySelector(${JSON.stringify(REPLY_BOX_SELECTOR)});
+        if (!box) return "none";
+        box.scrollIntoView({ block: "center" });
+        box.focus();
+        if (box.tagName === "TEXTAREA" || box.tagName === "INPUT") {
+          const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set;
+          setter.call(box, "");
+        } else {
+          const range = document.createRange();
+          range.selectNodeContents(box);
+          const selection = window.getSelection();
+          selection.removeAllRanges();
+          selection.addRange(range);
+          document.execCommand("delete");
+        }
+        box.dispatchEvent(new Event("input", { bubbles: true }));
+        return "ok";
+      })()`,
+    );
+    if (focused === "none") await sleep(500);
+  }
   if (focused === "none") throw new Error("未找到 X 回复输入框");
   await cdp.send("Input.insertText", { text }, { callTimeoutMs: 5000 }).catch(() => {});
   let inserted = false;
   try {
-    inserted =
-      JSON.parse(
-        await evaluate(
-          cdp,
-          `JSON.stringify(document.querySelector('textarea[aria-label="Post your reply"], textarea[placeholder="Post your reply"]')?.value === ${JSON.stringify(text)})`,
-        ),
-      ) === true;
+    const actual = JSON.parse(
+      await evaluate(
+        cdp,
+        `JSON.stringify((() => {
+          const box = document.querySelector(${JSON.stringify(REPLY_BOX_SELECTOR)});
+          if (!box) return "";
+          const value = box.tagName === "TEXTAREA" || box.tagName === "INPUT"
+            ? box.value
+            : (box.innerText || box.textContent || "");
+          return String(value).replace(/\\s+/g, " ").trim();
+        })())`,
+      ),
+    );
+    inserted = actual === String(text).replace(/\s+/g, " ").trim();
   } catch {}
   if (!inserted) {
     await evaluate(
       cdp,
       `(() => {
-        const box = document.querySelector('textarea[aria-label="Post your reply"], textarea[placeholder="Post your reply"]');
+        const box = document.querySelector(${JSON.stringify(REPLY_BOX_SELECTOR)});
         if (!box) return false;
         box.focus();
-        const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set;
-        setter.call(box, ${JSON.stringify(text)});
-        box.dispatchEvent(new Event("input", { bubbles: true }));
+        if (box.tagName === "TEXTAREA" || box.tagName === "INPUT") {
+          const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set;
+          setter.call(box, ${JSON.stringify(text)});
+          box.dispatchEvent(new Event("input", { bubbles: true }));
+        } else {
+          const range = document.createRange();
+          range.selectNodeContents(box);
+          const selection = window.getSelection();
+          selection.removeAllRanges();
+          selection.addRange(range);
+          let ok = false;
+          try { ok = document.execCommand("insertText", false, ${JSON.stringify(text)}); } catch {}
+          if (!ok || !(box.innerText || box.textContent || "").includes(${JSON.stringify(text)})) {
+            box.textContent = ${JSON.stringify(text)};
+            box.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: ${JSON.stringify(text)} }));
+          }
+        }
         return true;
       })()`,
     );
@@ -688,7 +734,7 @@ async function clickReply(cdp) {
         enabled.click();
         return JSON.stringify({ ok: true, via: 'click' });
       }
-      const box = document.querySelector('textarea[aria-label="Post your reply"], textarea[placeholder="Post your reply"]');
+      const box = document.querySelector(${JSON.stringify(REPLY_BOX_SELECTOR)});
       if (box) {
         box.focus();
         box.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', ctrlKey: true, bubbles: true, cancelable: true }));
@@ -708,8 +754,11 @@ async function replyBoxCleared(cdp) {
     const raw = await evaluate(
       cdp,
       `JSON.stringify((() => {
-        const box = document.querySelector('textarea[aria-label="Post your reply"], textarea[placeholder="Post your reply"]');
-        return box ? box.value : null;
+        const box = document.querySelector(${JSON.stringify(REPLY_BOX_SELECTOR)});
+        if (!box) return null;
+        return box.tagName === "TEXTAREA" || box.tagName === "INPUT"
+          ? box.value
+          : String(box.innerText || box.textContent || "").trim();
       })())`,
     );
     const value = JSON.parse(raw);
