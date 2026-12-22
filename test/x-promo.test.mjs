@@ -7,11 +7,13 @@ import { join } from "node:path";
 import {
   X_PROMO_ACTIONS,
   REPLY_BOX_SELECTOR,
+  automationBrowserArgs,
   createXPromoAutomation,
   createXPromoTool,
   findXBrowser,
   loadTokenFutureAccounts,
   nextXPromoRunAt,
+  replyComposeUrl,
   resolveXPromoPaths,
   startXPromoPanelServer,
   summarizeAccounts,
@@ -158,6 +160,28 @@ test("reply composer selector covers the Chinese contenteditable X UI", () => {
   assert.match(REPLY_BOX_SELECTOR, /contenteditable="true"/);
   assert.match(REPLY_BOX_SELECTOR, /发表您的回复/);
   assert.match(REPLY_BOX_SELECTOR, /tweetTextarea_0/);
+});
+
+test("reply composer URL targets the current tweet", () => {
+  assert.equal(
+    replyComposeUrl("2135257737327964313"),
+    "https://x.com/compose/post?in_reply_to=2135257737327964313",
+  );
+});
+
+test("automation browser uses a headed offscreen dedicated profile", () => {
+  const args = automationBrowserArgs(
+    "D:\\profile",
+    "https://x.com/example/status/1",
+    "http://127.0.0.1:7890",
+    9333,
+  );
+  assert.ok(args.includes("--user-data-dir=D:\\profile"));
+  assert.ok(args.includes("--remote-debugging-port=9333"));
+  assert.ok(args.includes("--window-position=-32000,-32000"));
+  assert.ok(args.includes("--disable-blink-features=AutomationControlled"));
+  assert.equal(args.includes("--headless=new"), false);
+  assert.equal(args.some((value) => value.startsWith("--user-agent=")), false);
 });
 
 test("x-promo tool requires explicit account selection and persists it", async () => {

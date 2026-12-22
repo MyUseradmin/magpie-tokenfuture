@@ -1,12 +1,9 @@
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
-  cpSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readFileSync,
-  rmSync,
   writeFileSync,
 } from "node:fs";
 import net from "node:net";
@@ -39,6 +36,10 @@ export const REPLY_BOX_SELECTOR = [
   'div[contenteditable="true"][role="textbox"]',
   '[role="textbox"][contenteditable="true"]',
 ].join(", ");
+
+export function replyComposeUrl(tweetId) {
+  return `https://x.com/compose/post?in_reply_to=${encodeURIComponent(String(tweetId ?? "").trim())}`;
+}
 
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
@@ -374,31 +375,14 @@ async function checkXReachable(proxy, platform) {
   return false;
 }
 
-function copyProfileForAutomation(paths) {
+function resolveXProfileForAutomation(paths) {
   if (!existsSync(paths.profileDir)) {
     throw new Error("还没有 X 登录配置，请先运行 action=login_x 登录 X");
   }
-  const sourceProfile = join(paths.profileDir, "Default");
-  const files = [
-    join(paths.profileDir, "Local State"),
-    join(sourceProfile, "Preferences"),
-    join(sourceProfile, "Secure Preferences"),
-    join(sourceProfile, "Network", "Cookies"),
-    join(sourceProfile, "Network", "Cookies-journal"),
-  ];
-  if (!existsSync(join(sourceProfile, "Network", "Cookies"))) {
+  if (!existsSync(join(paths.profileDir, "Default", "Network", "Cookies"))) {
     throw new Error("专用 Edge 配置里没有 X 登录 Cookie，请先运行 action=login_x");
   }
-  mkdirSync(paths.tmpRoot, { recursive: true });
-  const target = mkdtempSync(join(paths.tmpRoot, "tokenfuture-x-promo-"));
-  for (const source of files) {
-    if (!existsSync(source)) continue;
-    const relative = source.slice(paths.profileDir.length).replace(/^[\\/]+/, "");
-    const destination = join(target, relative);
-    mkdirSync(join(destination, ".."), { recursive: true });
-    cpSync(source, destination);
-  }
-  return target;
+  return paths.profileDir;
 }
 
 async function launchXLogin({
@@ -431,6 +415,43 @@ async function launchXLogin({
   return { opened: true, browserPath, profileDir, platform };
 }
 
+function findFreePort() {
+  return new Promise((resolvePort, reject) => {
+    const server = net.createServer();
+    server.unref();
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      const port = typeof address === "object" && address ? address.port : 0;
+      server.close((error) => {
+        if (error) reject(error);
+        else if (!port) reject(new Error("无法分配 X 自动化浏览器端口"));
+        else resolvePort(port);
+      });
+    });
+  });
+}
+
+export function automationBrowserArgs(profile, url, proxy, port) {
+  const args = [
+    `--user-data-dir=${profile}`,
+    "--disable-gpu",
+    `--remote-debugging-port=${port}`,
+    "--remote-allow-origins=*",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-extensions",
+    "--disable-sync",
+    "--disable-background-networking",
+    "--disable-blink-features=AutomationControlled",
+    "--window-size=1280,900",
+    "--window-position=-32000,-32000",
+  ];
+  if (proxy) args.push(`--proxy-server=${proxy}`);
+  args.push(url);
+  return args;
+}
+
 async function launchAutomationBrowser(url, profile, settings, proxy) {
   if (!settings.browserPath) {
     throw new Error("未找到 Microsoft Edge 或其他 Chromium 浏览器");
@@ -438,40 +459,29 @@ async function launchAutomationBrowser(url, profile, settings, proxy) {
   if (!existsSync(settings.browserPath)) {
     throw new Error(`浏览器不存在：${settings.browserPath}`);
   }
-  const args = [
-    `--user-data-dir=${profile}`,
-    "--headless=new",
-    "--disable-gpu",
-    "--remote-debugging-port=0",
-    "--remote-allow-origins=*",
-    "--no-first-run",
-    "--no-default-browser-check",
-    "--disable-extensions",
-    "--disable-sync",
-    "--disable-background-networking",
-    "--window-size=1280,900",
-    "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36",
-  ];
-  if (proxy) args.push(`--proxy-server=${proxy}`);
-  args.push(url);
+  const port = await findFreePort();
+  const args = automationBrowserArgs(profile, url, proxy, port);
   const child = spawn(settings.browserPath, args, {
     detached: true,
     stdio: "ignore",
     windowsHide: settings.platform === "win32",
   });
   child.unref();
-  const portFile = join(profile, "DevToolsActivePort");
-  let port = 0;
-  for (let attempt = 0; attempt < 200 && !port; attempt++) {
-    if (existsSync(portFile)) {
-      try {
-        const value = Number(readFileSync(portFile, "utf8").split(/\r?\n/)[0]);
-        if (Number.isInteger(value) && value > 0) port = value;
-      } catch {}
-    }
-    if (!port) await sleep(150);
+  const deadline = Date.now() + 30000;
+  let ready = false;
+  while (Date.now() < deadline && !ready) {
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/json/version`, {
+        signal: AbortSignal.timeout(1000),
+      });
+      ready = response.ok;
+    } catch {}
+    if (!ready) await sleep(200);
   }
-  if (!port) throw new Error("浏览器调试端口未就绪");
+  if (!ready) {
+    stopProcessTree(child.pid, settings.platform);
+    throw new Error("浏览器调试端口未就绪，请先关闭专用 X 窗口后重试");
+  }
   return { child, port, profile };
 }
 
@@ -633,15 +643,58 @@ async function loadTweetPage(cdp, url) {
 }
 
 async function hasComment(cdp, username) {
-  const raw = await evaluate(
-    cdp,
-    `JSON.stringify(document.body ? document.body.innerText.includes(${JSON.stringify(username)}) : false)`,
-  );
-  try {
-    return JSON.parse(raw) === true;
-  } catch {
-    return false;
+  const needle = String(username ?? "").replace(/\s+/g, "");
+  if (!needle) return false;
+  for (let attempt = 0; attempt < 15; attempt++) {
+    const raw = await evaluate(
+      cdp,
+      `JSON.stringify(Array.from(document.querySelectorAll("article")).some((article) =>
+        String(article.innerText || "").replace(/\\s+/g, "").includes(${JSON.stringify(needle)}),
+      ))`,
+    );
+    try {
+      if (JSON.parse(raw) === true) return true;
+    } catch {}
+    await evaluate(cdp, "window.scrollBy(0, 1200)");
+    await sleep(1000);
   }
+  return false;
+}
+
+async function openReplyComposer(cdp, tweetId) {
+  if (
+    JSON.parse(
+      await evaluate(
+        cdp,
+        `Boolean(document.querySelector(${JSON.stringify(REPLY_BOX_SELECTOR)}))`,
+      ),
+    )
+  ) {
+    return;
+  }
+  await cdp.send(
+    "Page.navigate",
+    { url: replyComposeUrl(tweetId) },
+    { callTimeoutMs: 10000 },
+  );
+
+  for (let attempt = 0; attempt < 20; attempt++) {
+    await sleep(500);
+    const state = JSON.parse(
+      await evaluate(
+        cdp,
+        `JSON.stringify({
+          box: Boolean(document.querySelector(${JSON.stringify(REPLY_BOX_SELECTOR)})),
+          ready: document.readyState === "complete"
+        })`,
+      ),
+    );
+    if (state.box && state.ready) {
+      await sleep(1500);
+      return;
+    }
+  }
+  throw new Error("X 回复页未出现输入框，请确认 X 登录有效且该帖允许回复");
 }
 
 async function fillReply(cdp, text) {
@@ -722,33 +775,32 @@ async function fillReply(cdp, text) {
 }
 
 async function clickReply(cdp) {
-  const raw = await evaluate(
-    cdp,
-    `(() => {
-      const candidates = Array.from(document.querySelectorAll('[role="button"], button')).filter((element) => {
-        const label = element.getAttribute('aria-label') || '';
-        if (/Replies/i.test(label)) return false;
-        const text = (element.innerText || '').replace(/\\s+/g, ' ').trim();
-        return text === 'Reply' || text === '回复' || text === 'Post' || text === '发布';
-      });
-      const enabled = candidates.find((element) => element.getAttribute('aria-disabled') !== 'true' && !element.disabled);
-      if (enabled) {
-        enabled.click();
-        return JSON.stringify({ ok: true, via: 'click' });
-      }
-      const box = document.querySelector(${JSON.stringify(REPLY_BOX_SELECTOR)});
-      if (box) {
-        box.focus();
-        box.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', ctrlKey: true, bubbles: true, cancelable: true }));
-        return JSON.stringify({ ok: true, via: 'ctrl-enter' });
-      }
-      return JSON.stringify({ ok: false, count: candidates.length });
-    })()`,
-  );
-  const result = JSON.parse(raw || "{}");
+  let result = {};
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const raw = await evaluate(
+      cdp,
+      `(() => {
+        const candidates = Array.from(document.querySelectorAll('[role="button"], button')).filter((element) => {
+          const label = element.getAttribute('aria-label') || '';
+          if (/Replies/i.test(label)) return false;
+          const text = (element.innerText || '').replace(/\\s+/g, ' ').trim();
+          return text === 'Reply' || text === '回复' || text === 'Post' || text === '发布';
+        });
+        const enabled = candidates.find((element) => element.getAttribute('aria-disabled') !== 'true' && !element.disabled);
+        if (enabled) {
+          enabled.click();
+          return JSON.stringify({ ok: true, via: 'click' });
+        }
+        return JSON.stringify({ ok: false, count: candidates.length });
+      })()`,
+    );
+    result = JSON.parse(raw || "{}");
+    if (result.ok) break;
+    await sleep(500);
+  }
   if (!result.ok) throw new Error("未找到可点击的 Reply 按钮");
   await sleep(3000);
-  return result;
+  return { ok: true, via: result.via };
 }
 
 async function replyBoxCleared(cdp) {
@@ -774,9 +826,6 @@ async function cleanupAutomationBrowser(session, platform) {
   if (!session) return;
   stopProcessTree(session.child.pid, platform);
   await sleep(400);
-  try {
-    rmSync(session.profile, { recursive: true, force: true });
-  } catch {}
 }
 
 async function runPromoAction({ paths, settings, action, args }) {
@@ -829,7 +878,7 @@ async function runPromoAction({ paths, settings, action, args }) {
     if (proxyInfo.proxy && !(await checkXReachable(proxyInfo.proxy, settings.platform))) {
       throw new Error("无法通过当前代理访问 x.com，请检查代理配置");
     }
-    const profile = copyProfileForAutomation(paths);
+    const profile = resolveXProfileForAutomation(paths);
     browserSession = await launchAutomationBrowser(
       promo.tweetUrl,
       profile,
@@ -873,6 +922,7 @@ async function runPromoAction({ paths, settings, action, args }) {
       };
     }
 
+    await openReplyComposer(cdp, promo.tweetId);
     await fillReply(cdp, account.username);
     const click = await clickReply(cdp);
     let cleared = false;
@@ -886,7 +936,11 @@ async function runPromoAction({ paths, settings, action, args }) {
     await sleep(1500);
     let verified = false;
     try {
-      await cdp.send("Page.reload", {}, { callTimeoutMs: 8000 });
+      await cdp.send(
+        "Page.navigate",
+        { url: promo.tweetUrl },
+        { callTimeoutMs: 8000 },
+      );
       await sleep(3000);
       await waitForTweet(cdp, 30000);
       verified = await hasComment(cdp, account.username);
