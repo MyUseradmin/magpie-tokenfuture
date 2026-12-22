@@ -1,6 +1,6 @@
 {
   "name": "magpie-tokenfuture",
-  "version": "0.7.3",
+  "version": "0.7.4",
   "description": "Magpie provider plugin for TokenFuture: OpenAI-compatible chat, browser sign-in, balance display, daily check-in and provider-panel X promo automation.",
   "type": "module",
   "main": "./index.mjs",
@@ -51,7 +51,7 @@
         }
       }
     ],
-    "maxConcurrency": 1,
+    "maxConcurrency": 4,
     "options": {
       "baseUrl": "https://tokenfuture.si/v1",
       "xPromoBrowser": "",
