@@ -127,6 +127,7 @@ test("config registers provider and is idempotent", async () => {
   assert.equal(provider.name, "TokenFuture");
   assert.equal(provider.npm, "@ai-sdk/openai-compatible");
   assert.equal(provider.api, DEFAULT_BASE);
+  assert.equal(plugin.auth.maxConcurrency, 1);
   assert.equal(Object.keys(provider.models).length, FALLBACK_IDS.length);
 });
 
@@ -159,6 +160,7 @@ test("ships the TokenFuture icon in plugin metadata and auth", async () => {
     readFileSync(new URL("../package.json", import.meta.url), "utf8"),
   );
   assert.match(manifest.magpie.icon, /^data:image\/svg\+xml;base64,/);
+  assert.equal(manifest.magpie.maxConcurrency, 1);
   const plugin = await TokenFuturePlugin({}, { env: {} });
   assert.equal(plugin.auth.icon, manifest.magpie.icon);
 });
