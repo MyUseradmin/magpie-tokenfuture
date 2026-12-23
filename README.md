@@ -42,6 +42,8 @@ TokenFuture 的签到接口只接受网页登录态，不接受 API Key。推荐
 
 插件提供 Magpie 工具 `magpie-tokenfuture_x_promo`，并自带后台自动评论，不需要单独复制 `x-promo` 脚本，也不需要系统计划任务。
 
+自动评论优先使用随插件依赖安装的 `playwright-core` headless 模式，复用现有专用 Edge/Chrome 配置；如果依赖不可用或启动失败，则回退到离屏普通 Edge/Chromium。用户无需全局安装 Playwright CLI。
+
 ### 首次设置
 
 1. 打开 TokenFuture 供应商编辑器，滚动到底部的 **X 评论福利** 面板。

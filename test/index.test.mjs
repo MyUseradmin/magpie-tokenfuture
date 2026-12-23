@@ -163,6 +163,7 @@ test("ships the TokenFuture icon in plugin metadata and auth", async () => {
   assert.match(manifest.magpie.icon, /^data:image\/svg\+xml;base64,/);
   assert.equal(manifest.magpie.maxConcurrency, 1);
   assert.equal(manifest.magpie.maxAccounts, 4);
+  assert.equal(typeof manifest.dependencies?.["playwright-core"], "string");
   const plugin = await TokenFuturePlugin({}, { env: {} });
   assert.equal(plugin.auth.icon, manifest.magpie.icon);
 });

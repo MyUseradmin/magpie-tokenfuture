@@ -452,6 +452,122 @@ export function automationBrowserArgs(profile, url, proxy, port) {
   return args;
 }
 
+const PLAYWRIGHT_AUTOMATION_ARGS = Object.freeze([
+  "--disable-blink-features=AutomationControlled",
+]);
+
+export function playwrightHeadlessUserAgent(version, platform = process.platform) {
+  const browserVersion = String(version ?? "").trim().replace(/^Chrome\//i, "");
+  if (!browserVersion) throw new Error("无法读取浏览器版本");
+  if (platform === "win32") {
+    return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${browserVersion} Safari/537.36`;
+  }
+  if (platform === "darwin") {
+    return `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${browserVersion} Safari/537.36`;
+  }
+  return `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${browserVersion} Safari/537.36`;
+}
+
+export function playwrightBrowserOptions(browserPath, proxy, userAgent) {
+  const options = {
+    headless: true,
+    executablePath: browserPath,
+    viewport: { width: 1280, height: 900 },
+    userAgent,
+    args: [...PLAYWRIGHT_AUTOMATION_ARGS],
+  };
+  if (proxy) options.proxy = { server: proxy };
+  return options;
+}
+
+export async function loadPlaywrightChromium(
+  importModule = (specifier) => import(specifier),
+) {
+  try {
+    const module = await importModule("playwright-core");
+    return module?.chromium ?? module?.default?.chromium ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function createPlaywrightCdp(page, context, timeoutMs = 15000) {
+  const defaultTimeout = Number.isFinite(timeoutMs) ? timeoutMs : 15000;
+  return {
+    playwright: true,
+    page,
+    context,
+    async send(method, params = {}, options = {}) {
+      if (method === "Page.enable") return {};
+      if (method === "Runtime.evaluate") {
+        const value = await page.evaluate(params.expression);
+        return { result: { value } };
+      }
+      if (method === "Page.navigate") {
+        await page.goto(String(params.url ?? ""), {
+          waitUntil: "commit",
+          timeout: Math.max(1000, Number(options?.callTimeoutMs) || defaultTimeout),
+        });
+        return {};
+      }
+      if (method === "Page.reload") {
+        await page.reload({
+          waitUntil: "commit",
+          timeout: Math.max(1000, Number(options?.callTimeoutMs) || defaultTimeout),
+        });
+        return {};
+      }
+      if (method === "Input.insertText") {
+        await page.keyboard.insertText(String(params.text ?? ""));
+        return {};
+      }
+      throw new Error(`Playwright 适配器不支持 CDP 方法：${method}`);
+    },
+    async close() {
+      await context.close().catch(() => {});
+    },
+  };
+}
+
+async function launchPlaywrightBrowser(url, profile, browserPath, proxy) {
+  if (!browserPath || !existsSync(browserPath)) return null;
+  const chromium = await loadPlaywrightChromium();
+  if (!chromium) return null;
+  const proxyOption = proxy ? { proxy: { server: proxy } } : {};
+  let probe = null;
+  let context = null;
+  try {
+    probe = await chromium.launch({
+      executablePath: browserPath,
+      headless: true,
+      args: [...PLAYWRIGHT_AUTOMATION_ARGS],
+      ...proxyOption,
+    });
+    const userAgent = playwrightHeadlessUserAgent(probe.version(), process.platform);
+    await probe.close();
+    probe = null;
+    context = await chromium.launchPersistentContext(
+      profile,
+      playwrightBrowserOptions(browserPath, proxy, userAgent),
+    );
+    const page = context.pages()[0] ?? (await context.newPage());
+    await page.goto(url, { waitUntil: "commit", timeout: 30000 });
+    const blocked = await page
+      .evaluate(() =>
+        /chrome-error:\/\/|HTTP ERROR 40[13]|拒绝访问 x\.com|This site can.t be reached|无法访问此网站/.test(
+          `${location.href}\n${document.body?.innerText ?? ""}`,
+        ),
+      )
+      .catch(() => false);
+    if (blocked) throw new Error("Playwright 页面被 X 拦截");
+    return createPlaywrightCdp(page, context, 15000);
+  } catch {
+    await probe?.close().catch(() => {});
+    await context?.close().catch(() => {});
+    return null;
+  }
+}
+
 async function launchAutomationBrowser(url, profile, settings, proxy) {
   if (!settings.browserPath) {
     throw new Error("未找到 Microsoft Edge 或其他 Chromium 浏览器");
@@ -784,7 +900,7 @@ async function clickReply(cdp) {
           const label = element.getAttribute('aria-label') || '';
           if (/Replies/i.test(label)) return false;
           const text = (element.innerText || '').replace(/\\s+/g, ' ').trim();
-          return text === 'Reply' || text === '回复' || text === 'Post' || text === '发布';
+          return /^(?:Reply|回复|Post|发布)(?:\\s+(?:Reply|回复|Post|发布))?$/i.test(text);
         });
         const enabled = candidates.find((element) => element.getAttribute('aria-disabled') !== 'true' && !element.disabled);
         if (enabled) {
@@ -879,15 +995,18 @@ async function runPromoAction({ paths, settings, action, args }) {
       throw new Error("无法通过当前代理访问 x.com，请检查代理配置");
     }
     const profile = resolveXProfileForAutomation(paths);
-    browserSession = await launchAutomationBrowser(
-      promo.tweetUrl,
-      profile,
-      { ...settings, browserPath },
-      proxyInfo.proxy,
-    );
-    const target = await findXPage(browserSession.port);
-    if (!target) throw new Error("未找到 X 页面");
-    cdp = await openCdp(target.webSocketDebuggerUrl);
+    cdp = await launchPlaywrightBrowser(promo.tweetUrl, profile, browserPath, proxyInfo.proxy);
+    if (!cdp) {
+      browserSession = await launchAutomationBrowser(
+        promo.tweetUrl,
+        profile,
+        { ...settings, browserPath },
+        proxyInfo.proxy,
+      );
+      const target = await findXPage(browserSession.port);
+      if (!target) throw new Error("未找到 X 页面");
+      cdp = await openCdp(target.webSocketDebuggerUrl);
+    }
     await cdp.send("Page.enable", {}, { callTimeoutMs: 5000 }).catch(() => {});
     await loadTweetPage(cdp, promo.tweetUrl);
 
@@ -967,7 +1086,7 @@ async function runPromoAction({ paths, settings, action, args }) {
     };
   } finally {
     try {
-      cdp?.close();
+      await cdp?.close();
     } catch {}
     await cleanupAutomationBrowser(browserSession, settings.platform);
     stopProcessTree(proxyInfo.startedPid, settings.platform);
@@ -1335,6 +1454,11 @@ export function createXPromoTool(settings = {}) {
 }
 
 export const _test = {
+  createPlaywrightCdp,
   findLatestXPromo,
+  launchPlaywrightBrowser,
+  loadPlaywrightChromium,
   normalizeProxy,
+  playwrightBrowserOptions,
+  playwrightHeadlessUserAgent,
 };

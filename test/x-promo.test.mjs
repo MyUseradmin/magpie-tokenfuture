@@ -7,6 +7,7 @@ import { join } from "node:path";
 import {
   X_PROMO_ACTIONS,
   REPLY_BOX_SELECTOR,
+  _test as xPromoInternals,
   automationBrowserArgs,
   createXPromoAutomation,
   createXPromoTool,
@@ -182,6 +183,85 @@ test("automation browser uses a headed offscreen dedicated profile", () => {
   assert.ok(args.includes("--disable-blink-features=AutomationControlled"));
   assert.equal(args.includes("--headless=new"), false);
   assert.equal(args.some((value) => value.startsWith("--user-agent=")), false);
+});
+
+test("Playwright headless uses a real browser UA, installed browser and proxy", () => {
+  const userAgent = xPromoInternals.playwrightHeadlessUserAgent(
+    "159.0.4402.78",
+    "win32",
+  );
+  assert.equal(
+    userAgent,
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.4402.78 Safari/537.36",
+  );
+  assert.doesNotMatch(userAgent, /Headless/);
+
+  const options = xPromoInternals.playwrightBrowserOptions(
+    "D:\\Edge\\msedge.exe",
+    "http://127.0.0.1:7890",
+    userAgent,
+  );
+  assert.equal(options.headless, true);
+  assert.equal(options.executablePath, "D:\\Edge\\msedge.exe");
+  assert.deepEqual(options.proxy, { server: "http://127.0.0.1:7890" });
+  assert.ok(options.args.includes("--disable-blink-features=AutomationControlled"));
+  assert.equal(options.userAgent, userAgent);
+});
+
+test("Playwright CDP adapter maps evaluation, navigation and text input", async () => {
+  const calls = [];
+  const page = {
+    async evaluate(expression) {
+      calls.push(["evaluate", expression]);
+      return "ok";
+    },
+    async goto(url, options) {
+      calls.push(["goto", url, options.waitUntil]);
+    },
+    async reload(options) {
+      calls.push(["reload", options.waitUntil]);
+    },
+    keyboard: {
+      async insertText(text) {
+        calls.push(["insertText", text]);
+      },
+    },
+  };
+  const context = {
+    async close() {
+      calls.push(["close"]);
+    },
+  };
+  const cdp = xPromoInternals.createPlaywrightCdp(page, context, 5000);
+  const result = await cdp.send("Runtime.evaluate", {
+    expression: "1 + 1",
+    returnByValue: true,
+  });
+  await cdp.send("Page.navigate", { url: "https://x.com/home" });
+  await cdp.send("Page.reload");
+  await cdp.send("Input.insertText", { text: "reply" });
+  await cdp.close();
+
+  assert.equal(result.result.value, "ok");
+  assert.deepEqual(calls, [
+    ["evaluate", "1 + 1"],
+    ["goto", "https://x.com/home", "commit"],
+    ["reload", "commit"],
+    ["insertText", "reply"],
+    ["close"],
+  ]);
+});
+
+test("Playwright loader returns null when playwright-core is unavailable", async () => {
+  const missing = await xPromoInternals.loadPlaywrightChromium(async () => {
+    throw new Error("missing");
+  });
+  assert.equal(missing, null);
+  const fakeChromium = { launchPersistentContext() {} };
+  const found = await xPromoInternals.loadPlaywrightChromium(async () => ({
+    chromium: fakeChromium,
+  }));
+  assert.equal(found, fakeChromium);
 });
 
 test("x-promo tool requires explicit account selection and persists it", async () => {
